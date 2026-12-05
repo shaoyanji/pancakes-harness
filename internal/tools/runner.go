@@ -49,6 +49,28 @@ func NewRunnerWithLimits(commands map[string]CommandSpec, maxStdoutBytes, maxStd
 	}
 }
 
+// HasTools reports whether at least one tool executable is configured.
+func (r *Runner) HasTools() bool {
+	if r == nil {
+		return false
+	}
+	for _, spec := range r.commands {
+		if spec.Path != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// HasTool reports whether a specific tool executable is configured.
+func (r *Runner) HasTool(name string) bool {
+	if r == nil {
+		return false
+	}
+	spec, ok := r.commands[name]
+	return ok && spec.Path != ""
+}
+
 func (r *Runner) Run(ctx context.Context, req Request) Response {
 	if err := req.Validate(); err != nil {
 		return FailureFromError(req.CallID, ErrorTypeSchema, err.Error())

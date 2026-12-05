@@ -2,12 +2,16 @@ package runtime
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"pancakes-harness/internal/backend"
 	"pancakes-harness/internal/eventlog"
 	"pancakes-harness/internal/model"
 	"pancakes-harness/internal/router"
+	"pancakes-harness/internal/tools"
 )
 
 func TestSessionRouterShortCircuitsBeforeInference(t *testing.T) {
@@ -117,5 +121,90 @@ func TestSessionRouterDirectInferenceProceedsAndExcludesRouterEventFromEgress(t 
 	}
 	if seenPacket == "" {
 		t.Fatal("inference packet was empty")
+	}
+}
+
+func TestSessionRouterDisablesToolsWhenRunnerHasNoExecutables(t *testing.T) {
+	t.Parallel()
+
+	mem := backend.NewMemoryBackend()
+	adapter := model.MockAdapter{
+		NameValue: "mock-inf",
+		CallFunc: func(ctx context.Context, req model.Request) ([]byte, error) {
+			return []byte(`{"decision":"answer","answer":"answered cleanly"}`), nil
+		},
+	}
+
+	r := router.New(router.Config{
+		Catalog: router.Catalog{
+			Tools: []router.ToolSpec{{Name: "host_role", Description: "role", ReadOnly: true}},
+		},
+		ToolCaller: router.StaticToolCaller{
+			Call: router.ProposedCall{Tool: "host_role", Args: map[string]string{"host": "fern"}, Calls: 1},
+			OK:   true,
+		},
+		DecisionModel: router.FixedDecisionModel{Label: "c0", Probability: 0.95, Margin: 0.8},
+	})
+
+	s, err := StartSession(Config{
+		SessionID:       "sess-router-notools",
+		DefaultBranchID: "main",
+		Backend:         mem,
+		ModelAdapter:    adapter,
+		ToolRunner:      tools.NewRunner(nil),
+		Router:          r,
+	})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+
+	res, err := s.HandleUserTurn(context.Background(), "main", "what role is fern")
+	if err != nil {
+		t.Fatalf("HandleUserTurn: %v", err)
+	}
+	if res.RouteDecision == nil || res.RouteDecision.Action != router.ActionDirectInference {
+		t.Fatalf("expected direct_inference when ToolRunner has no executables, got %+v", res.RouteDecision)
+	}
+}
+
+func TestSessionRouterRetriesWithoutOptionalContextOnBudgetExceeded(t *testing.T) {
+	t.Parallel()
+
+	decisionSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"pick":"c0","probability":0.95,"margin":0.85,"status":"selected"}`))
+	}))
+	defer decisionSrv.Close()
+
+	mem := backend.NewMemoryBackend()
+	adapter := model.MockAdapter{
+		NameValue: "mock-inf",
+		CallFunc: func(ctx context.Context, req model.Request) ([]byte, error) {
+			return []byte(`{"decision":"answer","answer":"ok despite large context"}`), nil
+		},
+	}
+
+	r := router.New(router.Config{
+		DecisionModel: router.HTTPDecisionModel{Endpoint: decisionSrv.URL},
+	})
+
+	s, err := StartSession(Config{
+		SessionID:       "sess-router-large-ctx",
+		DefaultBranchID: "main",
+		Backend:         mem,
+		ModelAdapter:    adapter,
+		Router:          r,
+	})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+
+	hugeContext := strings.Repeat("ctx ", 4000)
+	res, err := s.HandleUserTurnWithExternalContext(context.Background(), "main", "short question", hugeContext)
+	if err != nil {
+		t.Fatalf("expected turn to succeed when optional context exceeds router budget, got: %v", err)
+	}
+	if res.Answer != "ok despite large context" {
+		t.Fatalf("unexpected answer: %q", res.Answer)
 	}
 }

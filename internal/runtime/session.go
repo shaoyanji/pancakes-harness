@@ -213,12 +213,20 @@ func (s *Session) handleUserTurn(ctx context.Context, branchID, text, externalCo
 	var routeDec *router.RouteDecision
 	if s.router != nil {
 		routeStarted := time.Now()
-		allowTools := s.toolRunner != nil
+		allowTools := s.toolRunner != nil && s.toolRunner.HasTools()
 		rd, routeErr := s.router.Route(ctx, router.RouteInput{
 			Question:   text,
 			State:      externalContext,
 			AllowTools: &allowTools,
 		})
+		if errors.Is(routeErr, router.ErrBudgetExceeded) && externalContext != "" {
+			// Optional external context must not abort the turn before the
+			// assembler has a chance to compact or omit it.
+			rd, routeErr = s.router.Route(ctx, router.RouteInput{
+				Question:   text,
+				AllowTools: &allowTools,
+			})
+		}
 		s.observeLatency("router_latency_ms", time.Since(routeStarted))
 		if routeErr != nil {
 			return TurnResult{}, routeErr
@@ -261,7 +269,7 @@ func (s *Session) handleUserTurn(ctx context.Context, branchID, text, externalCo
 				RouteDecision: routeDec,
 			}, nil
 		case router.ActionExecuteTool:
-			if rd.ToolCall != nil && s.toolRunner != nil {
+			if rd.ToolCall != nil && s.toolRunner != nil && s.toolRunner.HasTool(rd.ToolCall.Tool) {
 				argsAny := make(map[string]any, len(rd.ToolCall.Args))
 				for k, v := range rd.ToolCall.Args {
 					argsAny[k] = v
