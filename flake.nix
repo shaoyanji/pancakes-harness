@@ -181,6 +181,7 @@
           packages = with pkgs; [
             go
             gopls
+            go-task
             nixfmt-rfc-style
           ];
 

@@ -1,0 +1,104 @@
+version: "3"
+
+vars:
+  VERSION:
+    sh: sed -n 's/.*releaseVersion = "\([^"]*\)".*/\1/p' cmd/harness/main.go | head -n1
+  TAG: 'v{{.VERSION}}'
+  DIST_DIR: dist
+  BIN_DIR: bin
+  LDFLAGS: '-s -w'
+
+tasks:
+  default:
+    desc: List available tasks
+    cmds:
+      - task --list
+
+  vet:
+    desc: Run go vet across all packages
+    cmds:
+      - go vet ./...
+
+  test:
+    desc: Run full Go test suite with race detector
+    cmds:
+      - go test -race -p 1 ./...
+
+  check:
+    desc: Run vet and race-enabled Go tests
+    deps:
+      - vet
+      - test
+
+  nix:check:
+    desc: Run full Nix flake checks (harness, vox, dream, demo-cli, tests)
+    cmds:
+      - nix flake check
+
+  build:
+    desc: Build all 4 Go binaries into bin/ for the current host
+    cmds:
+      - mkdir -p {{.BIN_DIR}}
+      - CGO_ENABLED=0 go build -trimpath -ldflags="{{.LDFLAGS}}" -o {{.BIN_DIR}}/harness ./cmd/harness
+      - CGO_ENABLED=0 go build -trimpath -ldflags="{{.LDFLAGS}}" -o {{.BIN_DIR}}/vox ./cmd/vox
+      - CGO_ENABLED=0 go build -trimpath -ldflags="{{.LDFLAGS}}" -o {{.BIN_DIR}}/dream-daemon ./cmd/dream
+      - CGO_ENABLED=0 go build -trimpath -ldflags="{{.LDFLAGS}}" -o {{.BIN_DIR}}/demo-cli ./cmd/demo-cli
+
+  build:all:
+    desc: Cross-compile release tarballs and SHA-256 checksums into dist/
+    cmds:
+      - |
+        set -euo pipefail
+        rm -rf "{{.DIST_DIR}}"
+        mkdir -p "{{.DIST_DIR}}"
+        for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+          GOOS="${target%/*}"
+          GOARCH="${target#*/}"
+          STAGE="{{.DIST_DIR}}/pancakes-harness_{{.VERSION}}_${GOOS}_${GOARCH}"
+          mkdir -p "${STAGE}"
+          CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath -ldflags="{{.LDFLAGS}}" -o "${STAGE}/harness" ./cmd/harness
+          CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath -ldflags="{{.LDFLAGS}}" -o "${STAGE}/vox" ./cmd/vox
+          CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath -ldflags="{{.LDFLAGS}}" -o "${STAGE}/dream-daemon" ./cmd/dream
+          CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath -ldflags="{{.LDFLAGS}}" -o "${STAGE}/demo-cli" ./cmd/demo-cli
+          cp README.md SPEC.md CHANGELOG.md tools.example.json "${STAGE}/"
+          tar -C "{{.DIST_DIR}}" -czf "{{.DIST_DIR}}/pancakes-harness_{{.VERSION}}_${GOOS}_${GOARCH}.tar.gz" "pancakes-harness_{{.VERSION}}_${GOOS}_${GOARCH}"
+          rm -rf "${STAGE}"
+        done
+        (cd "{{.DIST_DIR}}" && sha256sum *.tar.gz > checksums.txt)
+        cat "{{.DIST_DIR}}/checksums.txt"
+
+  release:dry-run:
+    desc: Run checks and build all release tarballs locally without tagging or pushing
+    cmds:
+      - task: check
+      - task: build:all
+
+  release:tag:
+    desc: Create and push annotated git tag v{{.VERSION}} to trigger the GitHub Release workflow
+    preconditions:
+      - sh: test -z "$(git status --porcelain)"
+        msg: "Working tree is dirty; commit or stash changes before releasing."
+      - sh: '! git rev-parse "{{.TAG}}" >/dev/null 2>&1'
+        msg: "Tag {{.TAG}} already exists locally."
+    cmds:
+      - task: check
+      - git tag -a "{{.TAG}}" -m "Release {{.TAG}}"
+      - git push origin "{{.TAG}}"
+      - echo "Pushed {{.TAG}}; GitHub Actions release workflow will publish binaries and checksums."
+
+  release:dispatch:
+    desc: Trigger the GitHub Actions release workflow manually via gh CLI (optional DRAFT=true)
+    vars:
+      DRAFT: '{{.DRAFT | default "false"}}'
+    cmds:
+      - gh workflow run release.yml -f tag="{{.TAG}}" -f draft="{{.DRAFT}}"
+
+  release:
+    desc: Publish a release (alias for release:tag)
+    cmds:
+      - task: release:tag
+
+  clean:
+    desc: Remove local build and release artifacts
+    cmds:
+      - rm -rf {{.BIN_DIR}} {{.DIST_DIR}}

@@ -162,7 +162,7 @@ Runs the router unit **without constructing a backend or main inference model ad
 
 ---
 
-## 4. Verification Contract
+## 4. Verification and Release Contract
 
 A release build is green when all of the following pass:
 
@@ -172,3 +172,8 @@ nix develop -c go test -race -p 1 ./...
 nix flake check
 nix build .#harness .#vox .#dream .#demo-cli
 ```
+
+CI & Releases:
+- `.github/workflows/ci.yml` runs `go vet ./...`, `go test -race -p 1 ./...`, and cross-compiles all four binaries (`harness`, `vox`, `dream-daemon`, `demo-cli`) for `linux/amd64`, `linux/arm64`, `darwin/amd64`, and `darwin/arm64` on every push/PR to `master`.
+- `.github/workflows/release.yml` builds static tarballs + `checksums.txt` and publishes a GitHub Release on `v*` tag push or `workflow_dispatch`.
+- `Taskfile.yml` exposes `task check`, `task build`, `task build:all`, `task release:dry-run`, `task release` (tags & pushes `v<releaseVersion>`), and `task release:dispatch`.
