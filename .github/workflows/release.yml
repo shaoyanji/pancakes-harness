@@ -49,11 +49,16 @@ jobs:
               VER=$(sed -n 's/.*releaseVersion = "\([^"]*\)".*/\1/p' cmd/harness/main.go | head -n1)
               TAG="v${VER}"
             fi
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              git checkout --detach "refs/tags/${TAG}"
+            fi
           else
             TAG="${GITHUB_REF_NAME}"
           fi
+          TARGET_SHA=$(git rev-parse HEAD)
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "target_sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Run vet and tests
         run: |
@@ -92,9 +97,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
+          TARGET_SHA: ${{ steps.meta.outputs.target_sha }}
         run: |
           set -euo pipefail
-          FLAGS=(--generate-notes --title "pancakes-harness ${TAG}")
+          FLAGS=(--generate-notes --title "pancakes-harness ${TAG}" --target "${TARGET_SHA}")
           if [ "${{ inputs.draft }}" = "true" ]; then
             FLAGS+=(--draft)
           fi
