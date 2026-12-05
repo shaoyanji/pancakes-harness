@@ -74,6 +74,9 @@ const (
 	envRouterMinProb          = "HARNESS_ROUTER_MIN_PROB"
 	envRouterMinMargin        = "HARNESS_ROUTER_MIN_MARGIN"
 	envRouterAllowWrite       = "HARNESS_ROUTER_ALLOW_WRITE"
+	envRouterAuthHeader       = "HARNESS_ROUTER_AUTH_HEADER"
+	envRouterAuthKey          = "HARNESS_ROUTER_AUTH_KEY"
+	envRouterBearer           = "HARNESS_ROUTER_BEARER_TOKEN"
 )
 
 var (
@@ -130,6 +133,8 @@ type launcherConfig struct {
 	routerMinProb          float64
 	routerMinMargin        float64
 	routerAllowWrite       bool
+	routerAuthHeader       string
+	routerAuthValue        string
 }
 
 type serveConfig struct {
@@ -355,6 +360,10 @@ type parsedFlags struct {
 }
 
 func parseLauncherFlags(args []string, getenv func(string) string) (parsedFlags, error) {
+	return parseLauncherFlagsWithMode(args, getenv, false)
+}
+
+func parseLauncherFlagsWithMode(args []string, getenv func(string) string, routeOnly bool) (parsedFlags, error) {
 	defaultTimeout, err := parseDurationOrDefault(getenv(envModelTimeout), 10*time.Second)
 	if err != nil {
 		return parsedFlags{}, err
@@ -403,6 +412,9 @@ func parseLauncherFlags(args []string, getenv func(string) string) (parsedFlags,
 	routerMinProbDefault := parseFloatOrDefault(getenv(envRouterMinProb), router.DefaultMinProbability)
 	routerMinMarginDefault := parseFloatOrDefault(getenv(envRouterMinMargin), router.DefaultMinMargin)
 	routerAllowWriteDefault := parseBoolOrDefault(getenv(envRouterAllowWrite), false)
+	routerAuthHeaderDefault := stringOrDefault(getenv(envRouterAuthHeader), "Authorization")
+	routerAuthKeyDefault := strings.TrimSpace(getenv(envRouterAuthKey))
+	routerBearerDefault := strings.TrimSpace(getenv(envRouterBearer))
 
 	fs := flag.NewFlagSet("harness", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -448,6 +460,9 @@ func parseLauncherFlags(args []string, getenv func(string) string) (parsedFlags,
 	routerMinProb := routerMinProbDefault
 	routerMinMargin := routerMinMarginDefault
 	routerAllowWrite := routerAllowWriteDefault
+	routerAuthHeader := routerAuthHeaderDefault
+	routerAuthKey := routerAuthKeyDefault
+	routerBearer := routerBearerDefault
 
 	fs.StringVar(&modelMode, "model-mode", modelModeDefault, "model adapter mode: mock|http|ollama")
 	fs.StringVar(&modelEndpoint, "model-endpoint", modelEndpointDefault, "HTTP model endpoint URL")
@@ -493,6 +508,9 @@ func parseLauncherFlags(args []string, getenv func(string) string) (parsedFlags,
 	fs.Float64Var(&routerMinProb, "router-min-prob", routerMinProbDefault, "router minimum decision probability")
 	fs.Float64Var(&routerMinMargin, "router-min-margin", routerMinMarginDefault, "router minimum decision margin")
 	fs.BoolVar(&routerAllowWrite, "router-allow-write", routerAllowWriteDefault, "allow non-read-only tools in router")
+	fs.StringVar(&routerAuthHeader, "router-auth-header", routerAuthHeaderDefault, "HTTP auth header name for router endpoints")
+	fs.StringVar(&routerAuthKey, "router-auth-key", routerAuthKeyDefault, "HTTP auth header value for router endpoints")
+	fs.StringVar(&routerBearer, "router-bearer-token", routerBearerDefault, "HTTP bearer token for router endpoints")
 
 	if err := fs.Parse(args); err != nil {
 		return parsedFlags{}, err
@@ -510,22 +528,6 @@ func parseLauncherFlags(args []string, getenv func(string) string) (parsedFlags,
 	sessionID = strings.TrimSpace(sessionID)
 	branchID = strings.TrimSpace(branchID)
 
-	if modelMode != "mock" && modelMode != "http" && modelMode != "ollama" {
-		return parsedFlags{}, fmt.Errorf("%w: %q", errUnsupportedModelMode, modelMode)
-	}
-	if backendMode != "memory" && backendMode != "xs" {
-		return parsedFlags{}, fmt.Errorf("%w: %q", errUnsupportedBackend, backendMode)
-	}
-	preprocessMode = strings.ToLower(strings.TrimSpace(preprocessMode))
-	if preprocessMode == "" {
-		preprocessMode = "off"
-	}
-	if preprocessMode != "off" && preprocessMode != "needle" {
-		return parsedFlags{}, fmt.Errorf("%w: %q", errUnsupportedPreprocess, preprocessMode)
-	}
-	if preprocessMode == "needle" && needleBridge == "" {
-		return parsedFlags{}, fmt.Errorf("needle bridge is required when preprocess=%s (set %s)", preprocessMode, envNeedleBridge)
-	}
 	routerMode = strings.ToLower(strings.TrimSpace(routerMode))
 	if routerMode == "" {
 		routerMode = "off"
@@ -536,14 +538,43 @@ func parseLauncherFlags(args []string, getenv func(string) string) (parsedFlags,
 	if routerMode == "http" && strings.TrimSpace(routerDecisionEndpoint) == "" {
 		return parsedFlags{}, errors.New("router decision endpoint is required when router-mode=http")
 	}
-	if modelMode == "http" && modelEndpoint == "" {
-		return parsedFlags{}, errors.New("model endpoint is required in http mode")
-	}
-	if modelMode == "ollama" && ollamaModel == "" {
-		return parsedFlags{}, errors.New("ollama model is required in ollama mode")
-	}
-	if modelBearer != "" && modelAuthKey != "" {
+	routerAuthHeader = strings.TrimSpace(routerAuthHeader)
+	routerAuthKey = strings.TrimSpace(routerAuthKey)
+	routerBearer = strings.TrimSpace(routerBearer)
+	if routerBearer != "" && routerAuthKey != "" {
 		return parsedFlags{}, errConflictingAuth
+	}
+	routerAuthValue := routerAuthKey
+	if routerBearer != "" {
+		routerAuthValue = "Bearer " + routerBearer
+	}
+
+	if !routeOnly {
+		if modelMode != "mock" && modelMode != "http" && modelMode != "ollama" {
+			return parsedFlags{}, fmt.Errorf("%w: %q", errUnsupportedModelMode, modelMode)
+		}
+		if backendMode != "memory" && backendMode != "xs" {
+			return parsedFlags{}, fmt.Errorf("%w: %q", errUnsupportedBackend, backendMode)
+		}
+		preprocessMode = strings.ToLower(strings.TrimSpace(preprocessMode))
+		if preprocessMode == "" {
+			preprocessMode = "off"
+		}
+		if preprocessMode != "off" && preprocessMode != "needle" {
+			return parsedFlags{}, fmt.Errorf("%w: %q", errUnsupportedPreprocess, preprocessMode)
+		}
+		if preprocessMode == "needle" && needleBridge == "" {
+			return parsedFlags{}, fmt.Errorf("needle bridge is required when preprocess=%s (set %s)", preprocessMode, envNeedleBridge)
+		}
+		if modelMode == "http" && modelEndpoint == "" {
+			return parsedFlags{}, errors.New("model endpoint is required in http mode")
+		}
+		if modelMode == "ollama" && ollamaModel == "" {
+			return parsedFlags{}, errors.New("ollama model is required in ollama mode")
+		}
+		if modelBearer != "" && modelAuthKey != "" {
+			return parsedFlags{}, errConflictingAuth
+		}
 	}
 
 	authValue := modelAuthKey
@@ -588,6 +619,8 @@ func parseLauncherFlags(args []string, getenv func(string) string) (parsedFlags,
 			routerMinProb:          routerMinProb,
 			routerMinMargin:        routerMinMargin,
 			routerAllowWrite:       routerAllowWrite,
+			routerAuthHeader:       routerAuthHeader,
+			routerAuthValue:        routerAuthValue,
 		},
 		bindAddr:      strings.TrimSpace(serveBind),
 		port:          servePort,
@@ -814,8 +847,8 @@ func buildRouter(cfg launcherConfig) (*router.Router, error) {
 	case cfg.routerCallerEndpoint != "":
 		caller = router.HTTPToolCaller{
 			Endpoint:     cfg.routerCallerEndpoint,
-			APIKey:       cfg.authValue,
-			APIKeyHeader: cfg.authHeader,
+			APIKey:       cfg.routerAuthValue,
+			APIKeyHeader: cfg.routerAuthHeader,
 			Timeout:      cfg.modelTimeout,
 		}
 	case cfg.routerNeedleEngine != "" && cfg.routerNeedleWeights != "":
@@ -841,8 +874,8 @@ func buildRouter(cfg launcherConfig) (*router.Router, error) {
 	case "http":
 		decision = router.HTTPDecisionModel{
 			Endpoint:     cfg.routerDecisionEndpoint,
-			APIKey:       cfg.authValue,
-			APIKeyHeader: cfg.authHeader,
+			APIKey:       cfg.routerAuthValue,
+			APIKeyHeader: cfg.routerAuthHeader,
 			Timeout:      cfg.modelTimeout,
 		}
 	default:
@@ -864,7 +897,7 @@ func buildRouter(cfg launcherConfig) (*router.Router, error) {
 // runRoute executes the router unit directly without constructing any backend
 // or inference model adapter.
 func runRoute(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(string) string) int {
-	parsed, err := parseLauncherFlags(args, getenv)
+	parsed, err := parseLauncherFlagsWithMode(args, getenv, true)
 	if err != nil {
 		fmt.Fprintf(stderr, "config error: %v\n", err)
 		return 2

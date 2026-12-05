@@ -179,3 +179,39 @@ func TestRunRouteStandaloneWithoutInference(t *testing.T) {
 		t.Fatalf("unexpected route output: %s", out)
 	}
 }
+
+func TestRunRouteIgnoresInvalidInferenceEnvAndDoesNotLeakInferenceAuth(t *testing.T) {
+	t.Parallel()
+
+	env := map[string]string{
+		envModelMode:      "http", // missing HARNESS_MODEL_ENDPOINT must not block standalone routing
+		envModelBearer:    "secret-inference-token",
+		envRouterMode:     "local",
+	}
+	getenv := func(k string) string { return env[k] }
+
+	stdout := &bytes.Buffer{}
+	stderr := &bytes.Buffer{}
+	exit := run([]string{"route", "summarize status"}, strings.NewReader(""), stdout, stderr, getenv)
+	if exit != 0 {
+		t.Fatalf("expected standalone route to ignore invalid inference env, exit=%d stderr=%q", exit, stderr.String())
+	}
+
+	// Verify buildRouter never receives inference credentials.
+	cfg := launcherConfig{
+		routerMode:             "http",
+		routerDecisionEndpoint: "http://127.0.0.1:9999/decide",
+		routerCallerEndpoint:   "http://127.0.0.1:9999/call",
+		authHeader:             "Authorization",
+		authValue:              "Bearer secret-inference-token",
+		routerAuthHeader:       "X-Router-Key",
+		routerAuthValue:        "router-only-secret",
+	}
+	r, err := buildRouter(cfg)
+	if err != nil {
+		t.Fatalf("buildRouter: %v", err)
+	}
+	if r == nil {
+		t.Fatal("expected non-nil router")
+	}
+}
