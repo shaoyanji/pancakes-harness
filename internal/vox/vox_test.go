@@ -376,3 +376,26 @@ func TestAskFallsBackWhenTheCallerCannotGroundAnArgument(t *testing.T) {
 		t.Fatalf("the refusal reason was not reported: %q", res.Reason)
 	}
 }
+
+type failOnCallDecision struct{}
+
+func (failOnCallDecision) Name() string { return "fail-on-call" }
+func (failOnCallDecision) Choose(context.Context, vox.LaneRequest) (vox.Verdict, error) {
+	return vox.Verdict{}, errors.New("decision model must not be called when voice is disabled and no tool was proposed")
+}
+
+func TestAskWithVoiceDisabledDeclinesNoToolWithoutCallingDecision(t *testing.T) {
+	engine := vox.Engine{
+		Manifest: roleManifest(),
+		Caller:   vox.ReplayCaller{Path: replayFile(t, `{"function_calls":[]}`)},
+		Decision: failOnCallDecision{},
+		Voice:    nil,
+	}
+	res, err := engine.Ask(context.Background(), "hello")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.Kind != vox.KindDeclined {
+		t.Fatalf("expected declined when voice is disabled and no tool was proposed, got %s (%s)", res.Kind, res.Reason)
+	}
+}

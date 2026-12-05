@@ -62,6 +62,8 @@ type Result struct {
 // Ask is one turn: route via internal/router, then run tool or explain via Voice.
 // A refusal is a Result with a reason, because "nothing happened, and here is why"
 // is an answer.
+var errNoVoiceWithoutTool = errors.New("no voice configured for no-tool request")
+
 func (e Engine) Ask(ctx context.Context, question string) (Result, error) {
 	res := Result{
 		Confidence: 0,
@@ -77,6 +79,11 @@ func (e Engine) Ask(ctx context.Context, question string) (Result, error) {
 		AllowWrite: &e.AllowWrite,
 	})
 	if err != nil {
+		if errors.Is(err, errNoVoiceWithoutTool) {
+			res.Kind = KindDeclined
+			res.Reason = "no tool call proposed and voice is disabled"
+			return res, nil
+		}
 		return res, err
 	}
 
@@ -147,7 +154,7 @@ func (e Engine) buildRouter() *router.Router {
 	}
 	var dm router.DecisionModel
 	if e.Decision != nil {
-		dm = voxDecisionAdapter{decision: e.Decision}
+		dm = voxDecisionAdapter{decision: e.Decision, voiceEnabled: e.Voice != nil}
 	}
 	return router.New(router.Config{
 		Catalog:       router.Catalog{Tools: specs},
@@ -196,12 +203,25 @@ func (a voxCallerAdapter) Propose(ctx context.Context, prompt string, _ router.C
 }
 
 type voxDecisionAdapter struct {
-	decision Decision
+	decision     Decision
+	voiceEnabled bool
 }
 
 func (a voxDecisionAdapter) Name() string { return a.decision.Name() }
 
 func (a voxDecisionAdapter) Decide(ctx context.Context, req router.DecisionRequest) (router.Verdict, error) {
+	if !a.voiceEnabled {
+		hasToolLane := false
+		for _, c := range req.Choices {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.Text)), router.LaneRunTool) {
+				hasToolLane = true
+				break
+			}
+		}
+		if !hasToolLane {
+			return router.Verdict{}, errNoVoiceWithoutTool
+		}
+	}
 	choices := make([]Choice, 0, len(req.Choices))
 	for _, c := range req.Choices {
 		choices = append(choices, Choice{Label: c.Label, Text: c.Text})
