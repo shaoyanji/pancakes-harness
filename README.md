@@ -11,11 +11,12 @@ The public promise is:
 This repository provides a thin core that:
 
 - persists session/branch/consult state locally
+- routes requests through an **inference-independent router unit** (`internal/router`) with pluggable decision models and tool-call models
 - rebuilds context from local state
-- assembles model-bound packets under a strict envelope budget
-- exposes a small local HTTP API (`/v1/turn`, `/v1/agent-call`, replay/health/metrics)
+- assembles model-bound packets under a strict envelope budget (14,336 bytes)
+- exposes a small local HTTP API (`/v1/route`, `/v1/turn`, `/v1/agent-call`, replay/health/metrics)
 
-Release line: `v0.2.4`
+Release line: `v0.4.0` (see [`SPEC.md`](SPEC.md) for the authoritative reconciled specification).
 
 This repository does not provide the full agent policy layer (approvals, sandbox policy, orchestration strategy, cluster scheduler, or UI).
 

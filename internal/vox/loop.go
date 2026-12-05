@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"pancakes-harness/internal/router"
 )
 
 // Result kinds. They are the CLI's exit codes too, so a script never parses
@@ -19,15 +21,17 @@ const (
 
 // Lane labels the decision model chooses between.
 const (
-	LaneRunTool      = "run_tool"
-	LaneAnswer       = "answer_directly"
-	LaneEscalate     = "escalate"
-	laneInstructions = "Pick the lane that answers the question with the least invented content. run_tool is correct when the named tool's output answers it; answer_directly when no lookup is needed; escalate when the request needs a reasoning model, a plan, or more than one lookup."
-	defaultMinProb   = 0.8
-	defaultMinMargin = 0.15
+	LaneRunTool      = router.LaneRunTool
+	LaneAnswer       = router.LaneAnswerDirectly
+	LaneEscalate     = router.LaneEscalate
+	laneInstructions = router.DefaultLaneInstructions
+	defaultMinProb   = router.DefaultMinProbability
+	defaultMinMargin = router.DefaultMinMargin
 )
 
-// Engine is the whole harness: a surface, a caller, a router and a voice.
+// Engine is the explainer harness: a surface, a caller, a router and a voice.
+// Routing (tool-call validation, decision model evaluation, confidence and
+// write-safety gates) is delegated to internal/router, independent of Voice.
 type Engine struct {
 	Manifest   Manifest
 	Caller     Caller
@@ -55,8 +59,11 @@ type Result struct {
 	Voice       string            `json:"voice"`
 }
 
-// Ask is one turn: call, route, run, explain. A refusal is a Result with a
-// reason, because "nothing happened, and here is why" is an answer.
+// Ask is one turn: route via internal/router, then run tool or explain via Voice.
+// A refusal is a Result with a reason, because "nothing happened, and here is why"
+// is an answer.
+var errNoVoiceWithoutTool = errors.New("no voice configured for no-tool request")
+
 func (e Engine) Ask(ctx context.Context, question string) (Result, error) {
 	res := Result{
 		Confidence: 0,
@@ -65,109 +72,176 @@ func (e Engine) Ask(ctx context.Context, question string) (Result, error) {
 		Voice:      nameOf(e.Voice),
 	}
 
-	call, ok, err := e.Caller.Call(ctx, question, e.Manifest)
+	r := e.buildRouter()
+	dec, err := r.Route(ctx, router.RouteInput{
+		Question:   question,
+		State:      question,
+		AllowWrite: &e.AllowWrite,
+	})
 	if err != nil {
-		switch {
-		case errors.Is(err, ErrUngrounded):
-			// The caller proposed a call and then flagged one of its own
-			// arguments as not in the question. Nothing is executable, but
-			// nothing invented ran either: the smaller answer is the chat
-			// lane, not a dead turn. Measured on the fleet battery, where
-			// "what is 2 plus 2" reached this branch.
-			res.Reason = err.Error() + "; no tool ran"
-			return e.answerWithoutCall(ctx, question, res)
-		case errors.Is(err, ErrUnknownTool), errors.Is(err, ErrMissingArg):
+		if errors.Is(err, errNoVoiceWithoutTool) {
 			res.Kind = KindDeclined
-			res.Reason = err.Error()
+			res.Reason = "no tool call proposed and voice is disabled"
 			return res, nil
-		case errors.Is(err, ErrNoCaller):
-			// No engine on this platform (it ships arm64 only). The question is
-			// still answerable, but only by a chat lane — and answerWithoutCall
-			// checks that one exists instead of assuming it.
+		}
+		return res, err
+	}
+
+	res.Lane = dec.Lane
+	res.Probability = dec.Verdict.Probability
+	res.Margin = dec.Verdict.Margin
+	if dec.ToolCall != nil {
+		res.Confidence = dec.ToolCall.Confidence
+	}
+	if dec.Reason != "" {
+		res.Reason = dec.Reason
+	}
+	for _, chk := range dec.Checks {
+		if chk.Rule == "tool_caller" && !chk.OK {
 			res.Reason = "no tool caller on this host: answered from the chat lane alone"
-			return e.answerWithoutCall(ctx, question, res)
-		default:
-			return res, err
+			break
 		}
 	}
 
-	if !ok {
-		return e.answerWithoutCall(ctx, question, res)
-	}
-	res.Confidence = call.Confidence
-	if call.Calls > 1 {
-		// The Pareto rule: a caller is for one deterministic lookup. A request
-		// that decomposes belongs to a planner, so it is escalated, not merged.
-		res.Kind = KindEscalate
-		res.Reason = fmt.Sprintf("the request decomposed into %d calls; a caller is not a planner", call.Calls)
+	switch dec.Action {
+	case router.ActionDecline:
+		res.Kind = KindDeclined
 		return res, nil
-	}
-
-	choices := []Choice{
-		{Label: "c0", Text: LaneRunTool + ": run " + call.Tool + " with the arguments the caller proposed"},
-		{Label: "c1", Text: LaneAnswer + ": answer from the prompt alone, with no lookup"},
-		{Label: "c2", Text: LaneEscalate + ": hand the request to a reasoning model"},
-	}
-	lane, err := e.route(ctx, question, question, choices, LaneRunTool)
-	if err != nil {
-		return res, err
-	}
-	laneName := resolveLane(lane.Pick, choices)
-	res.Lane = laneName
-	res.Probability, res.Margin = lane.Probability, lane.Margin
-
-	if !e.confident(lane) {
+	case router.ActionEscalate:
+		res.Kind = KindEscalate
+		return res, nil
+	case router.ActionConfirm:
 		res.Kind = KindConfirm
-		res.Tool, res.Args = call.Tool, call.Args
-		res.Reason = fmt.Sprintf("the lane is %s at p=%.2f m=%.2f; a decision below the gate is a proposal, not an action", laneName, lane.Probability, lane.Margin)
+		if dec.ToolCall != nil {
+			res.Tool = dec.ToolCall.Tool
+			res.Args = dec.ToolCall.Args
+		}
 		return res, nil
-	}
-
-	switch laneName {
-	case LaneRunTool:
-		return e.runTool(ctx, question, call, res)
-	case LaneAnswer:
+	case router.ActionExecuteTool:
+		if dec.ToolCall == nil {
+			res.Kind = KindDeclined
+			res.Reason = "router selected execute_tool with no tool call"
+			return res, nil
+		}
+		return e.runTool(ctx, question, Call{
+			Tool:       dec.ToolCall.Tool,
+			Args:       dec.ToolCall.Args,
+			Confidence: dec.ToolCall.Confidence,
+			Calls:      dec.ToolCall.Calls,
+		}, res)
+	case router.ActionDirectInference:
 		return e.speak(ctx, question, res)
-	case LaneEscalate:
-		res.Kind = KindEscalate
-		res.Reason = "the lane asked for a reasoning model"
-		return res, nil
 	default:
 		res.Kind = KindConfirm
-		res.Tool, res.Args = call.Tool, call.Args
-		res.Reason = "the lane named an option this harness cannot carry out: " + lane.Pick
+		res.Reason = "unsupported router action: " + string(dec.Action)
 		return res, nil
 	}
 }
 
-func (e Engine) answerWithoutCall(ctx context.Context, question string, res Result) (Result, error) {
-	if e.Voice == nil {
-		res.Kind = KindDeclined
-		res.Reason = "the caller proposed no call and there is no chat lane to answer"
-		return res, nil
+func (e Engine) buildRouter() *router.Router {
+	specs := make([]router.ToolSpec, 0, len(e.Manifest.Tools))
+	for _, t := range e.Manifest.Tools {
+		specs = append(specs, router.ToolSpec{
+			Name:        t.Name,
+			Description: t.Description,
+			Parameters:  t.Parameters,
+			ReadOnly:    t.ReadOnly,
+		})
 	}
-	choices := []Choice{
-		{Label: "c0", Text: LaneAnswer + ": the caller found no lookup and a chat model answers from the prompt"},
-		{Label: "c1", Text: LaneEscalate + ": the request needs a reasoning model"},
+	var tc router.ToolCaller
+	if e.Caller != nil {
+		tc = voxCallerAdapter{caller: e.Caller, manifest: e.Manifest}
 	}
-	lane, err := e.route(ctx, question, question, choices, LaneAnswer)
+	var dm router.DecisionModel
+	if e.Decision != nil {
+		dm = voxDecisionAdapter{decision: e.Decision, voiceEnabled: e.Voice != nil}
+	}
+	return router.New(router.Config{
+		Catalog:       router.Catalog{Tools: specs},
+		ToolCaller:    tc,
+		DecisionModel: dm,
+		Policy: router.Policy{
+			MinProbability: e.MinProb,
+			MinMargin:      e.MinMargin,
+			AllowWrite:     e.AllowWrite,
+		},
+	})
+}
+
+type voxCallerAdapter struct {
+	caller   Caller
+	manifest Manifest
+}
+
+func (a voxCallerAdapter) Name() string { return a.caller.Name() }
+
+func (a voxCallerAdapter) Propose(ctx context.Context, prompt string, _ router.Catalog) (router.ProposedCall, bool, error) {
+	call, ok, err := a.caller.Call(ctx, prompt, a.manifest)
 	if err != nil {
-		return res, err
+		switch {
+		case errors.Is(err, ErrUngrounded):
+			return router.ProposedCall{}, false, fmt.Errorf("%w: %s", router.ErrUngrounded, err.Error())
+		case errors.Is(err, ErrUnknownTool):
+			return router.ProposedCall{}, false, fmt.Errorf("%w: %s", router.ErrUnknownTool, err.Error())
+		case errors.Is(err, ErrMissingArg):
+			return router.ProposedCall{}, false, fmt.Errorf("%w: %s", router.ErrMissingArg, err.Error())
+		case errors.Is(err, ErrNoCaller):
+			return router.ProposedCall{}, false, router.ErrNoToolCaller
+		default:
+			return router.ProposedCall{}, false, err
+		}
 	}
-	laneName := resolveLane(lane.Pick, choices)
-	res.Lane = laneName
-	res.Probability, res.Margin = lane.Probability, lane.Margin
-	if laneName == LaneEscalate {
-		res.Kind = KindEscalate
-		res.Reason = "no tool call, and the lane asked for a reasoning model"
-		return res, nil
+	if !ok {
+		return router.ProposedCall{}, false, nil
 	}
-	if !e.confident(lane) {
-		res.Kind = KindConfirm
-		res.Reason = "no tool call, and the lane is below the gate"
-		return res, nil
+	return router.ProposedCall{
+		Tool:       call.Tool,
+		Args:       call.Args,
+		Confidence: call.Confidence,
+		Calls:      call.Calls,
+	}, true, nil
+}
+
+type voxDecisionAdapter struct {
+	decision     Decision
+	voiceEnabled bool
+}
+
+func (a voxDecisionAdapter) Name() string { return a.decision.Name() }
+
+func (a voxDecisionAdapter) Decide(ctx context.Context, req router.DecisionRequest) (router.Verdict, error) {
+	if !a.voiceEnabled {
+		hasToolLane := false
+		for _, c := range req.Choices {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.Text)), router.LaneRunTool) {
+				hasToolLane = true
+				break
+			}
+		}
+		if !hasToolLane {
+			return router.Verdict{}, errNoVoiceWithoutTool
+		}
 	}
-	return e.speak(ctx, question, res)
+	choices := make([]Choice, 0, len(req.Choices))
+	for _, c := range req.Choices {
+		choices = append(choices, Choice{Label: c.Label, Text: c.Text})
+	}
+	v, err := a.decision.Choose(ctx, LaneRequest{
+		State:        req.State,
+		Question:     req.Question,
+		Instructions: req.Instructions,
+		Choices:      choices,
+	})
+	if err != nil {
+		return router.Verdict{}, err
+	}
+	return router.Verdict{
+		Status:      v.Status,
+		Pick:        v.Pick,
+		Probability: v.Probability,
+		Margin:      v.Margin,
+		Model:       a.decision.Name(),
+	}, nil
 }
 
 func (e Engine) runTool(ctx context.Context, question string, call Call, res Result) (Result, error) {
@@ -218,21 +292,7 @@ func (e Engine) speak(ctx context.Context, question string, res Result) (Result,
 	return res, nil
 }
 
-func (e Engine) route(ctx context.Context, question, state string, choices []Choice, fallback string) (Verdict, error) {
-	if e.Decision == nil {
-		return Verdict{Status: "selected", Pick: fallback, Probability: 1, Margin: 1}, nil
-	}
-	return e.Decision.Choose(ctx, LaneRequest{
-		State:        state,
-		Question:     question,
-		Instructions: laneInstructions,
-		Choices:      choices,
-	})
-}
-
-// resolveLane maps a decision's pick back to a lane name. A decision model
-// answers with the criteria KEY (`c0`), not the text it was given, so the label
-// is looked up; a model that answers with the lane name itself is accepted too.
+// resolveLane maps a decision's pick back to a lane name. Kept for package tests.
 func resolveLane(pick string, choices []Choice) string {
 	for _, c := range choices {
 		if c.Label == pick {
@@ -241,21 +301,6 @@ func resolveLane(pick string, choices []Choice) string {
 		}
 	}
 	return strings.TrimSpace(pick)
-}
-
-func (e Engine) confident(v Verdict) bool {
-	if !v.Selected() {
-		return false
-	}
-	prob := e.MinProb
-	if prob == 0 {
-		prob = defaultMinProb
-	}
-	margin := e.MinMargin
-	if margin == 0 {
-		margin = defaultMinMargin
-	}
-	return v.Probability >= prob && v.Margin >= margin
 }
 
 func nameOf(v any) string {

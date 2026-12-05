@@ -21,6 +21,7 @@ import (
 	"pancakes-harness/internal/model"
 	"pancakes-harness/internal/preprocess"
 	"pancakes-harness/internal/replay"
+	"pancakes-harness/internal/router"
 	"pancakes-harness/internal/tools"
 )
 
@@ -50,8 +51,11 @@ type Config struct {
 	Preprocessor Preprocessor
 
 	// v0.3.1 Gemini compaction
-	Compactor        compactor.Compactor
+	Compactor          compactor.Compactor
 	CompactionSchedule compactor.ScheduleConfig
+
+	// v0.4.0 inference-independent router unit (decision + tool-call models).
+	Router *router.Router
 }
 
 type Session struct {
@@ -73,6 +77,7 @@ type Session struct {
 	scheduler *compactor.Scheduler
 
 	preprocessor Preprocessor
+	router       *router.Router
 
 	mu      sync.Mutex
 	counter int
@@ -92,6 +97,7 @@ type TurnResult struct {
 	PacketEnvelopeBytes  int
 	Selected             []egress.Selected
 	SelectionExplanation *egress.Explanation
+	RouteDecision        *router.RouteDecision
 }
 
 type ReplayResult struct {
@@ -132,6 +138,7 @@ func StartSession(cfg Config) (*Session, error) {
 		compactor:         cfg.Compactor,
 		scheduler:         sched,
 		preprocessor:      cfg.Preprocessor,
+		router:            cfg.Router,
 	}
 
 	events, err := s.backendListEventsBySession(context.Background(), s.id)
@@ -200,6 +207,82 @@ func (s *Session) handleUserTurn(ctx context.Context, branchID, text, externalCo
 	var auditTracker *audit.Tracker
 	if s.metrics != nil {
 		auditTracker = audit.NewTracker(s.auditConfig, consultID, s.id, branchID)
+	}
+
+	// Run the inference-independent router unit before packet assembly or inference.
+	var routeDec *router.RouteDecision
+	if s.router != nil {
+		routeStarted := time.Now()
+		allowTools := s.toolRunner != nil && s.toolRunner.HasTools()
+		rd, routeErr := s.router.Route(ctx, router.RouteInput{
+			Question:   text,
+			State:      externalContext,
+			AllowTools: &allowTools,
+		})
+		if errors.Is(routeErr, router.ErrBudgetExceeded) && externalContext != "" {
+			// Optional external context must not abort the turn before the
+			// assembler has a chance to compact or omit it.
+			rd, routeErr = s.router.Route(ctx, router.RouteInput{
+				Question:   text,
+				AllowTools: &allowTools,
+			})
+		}
+		s.observeLatency("router_latency_ms", time.Since(routeStarted))
+		if routeErr != nil {
+			return TurnResult{}, routeErr
+		}
+		routeDec = &rd
+
+		meta := map[string]any{
+			"action":         string(rd.Action),
+			"lane":           rd.Lane,
+			"tool_caller":    rd.ToolCaller,
+			"decision_model": rd.DecisionModel,
+			"probability":    rd.Verdict.Probability,
+			"margin":         rd.Verdict.Margin,
+			"status":         rd.Verdict.Status,
+			"reason":         rd.Reason,
+		}
+		if rd.ToolCall != nil {
+			meta["tool"] = rd.ToolCall.Tool
+		}
+		routeEvt := eventlog.Event{
+			ID:        s.nextEventID("router.decision"),
+			SessionID: s.id,
+			TS:        time.Now().UTC(),
+			Kind:      eventlog.KindRouterDecision,
+			BranchID:  branchID,
+			Meta:      meta,
+		}
+		if err := s.backendAppendEvent(ctx, routeEvt); err != nil {
+			return TurnResult{}, err
+		}
+
+		switch rd.Action {
+		case router.ActionDecline, router.ActionConfirm, router.ActionEscalate:
+			// Short-circuit before inference: the router's verdict stands.
+			return TurnResult{
+				SessionID:     s.id,
+				BranchID:      branchID,
+				Decision:      string(rd.Action),
+				Answer:        rd.Reason,
+				RouteDecision: routeDec,
+			}, nil
+		case router.ActionExecuteTool:
+			if rd.ToolCall != nil && s.toolRunner != nil && s.toolRunner.HasTool(rd.ToolCall.Tool) {
+				argsAny := make(map[string]any, len(rd.ToolCall.Args))
+				for k, v := range rd.ToolCall.Args {
+					argsAny[k] = v
+				}
+				if err := s.executeToolCalls(ctx, branchID, []model.ToolCall{{
+					Tool:   rd.ToolCall.Tool,
+					CallID: s.nextEventID("router.tool"),
+					Args:   argsAny,
+				}}); err != nil {
+					return TurnResult{}, err
+				}
+			}
+		}
 	}
 
 	var lastPacketBytes int
@@ -293,6 +376,7 @@ func (s *Session) handleUserTurn(ctx context.Context, branchID, text, externalCo
 						PacketEnvelopeBytes:  lastPacketBytes,
 						Selected:             append([]egress.Selected(nil), lastSelected...),
 						SelectionExplanation: cloneExplanation(lastExplanation),
+						RouteDecision:        routeDec,
 					}, nil
 				}
 			}
@@ -329,6 +413,7 @@ func (s *Session) handleUserTurn(ctx context.Context, branchID, text, externalCo
 				PacketEnvelopeBytes:  lastPacketBytes,
 				Selected:             append([]egress.Selected(nil), lastSelected...),
 				SelectionExplanation: cloneExplanation(lastExplanation),
+				RouteDecision:        routeDec,
 			}, nil
 		case "tool_calls":
 			if err := s.executeToolCalls(ctx, branchID, callResult.Response.ToolCalls); err != nil {
@@ -797,12 +882,12 @@ func (s *Session) runCompaction(ctx context.Context, branchID string, events []e
 		Kind:      eventlog.KindASTPersisted,
 		BranchID:  branchID,
 		Meta: map[string]any{
-			"blob_ref":       blobRef,
-			"summary_id":     resp.Checkpoint.SummaryID,
-			"input_events":   resp.Metrics.InputEvents,
-			"output_bytes":   resp.Metrics.OutputBytes,
-			"chunk_count":    resp.Metrics.ChunkCount,
-			"merge_pass":     resp.Metrics.MergePass,
+			"blob_ref":        blobRef,
+			"summary_id":      resp.Checkpoint.SummaryID,
+			"input_events":    resp.Metrics.InputEvents,
+			"output_bytes":    resp.Metrics.OutputBytes,
+			"chunk_count":     resp.Metrics.ChunkCount,
+			"merge_pass":      resp.Metrics.MergePass,
 			"compression_pct": fmt.Sprintf("%.1f", resp.Metrics.CompressionPct),
 		},
 	}
@@ -816,18 +901,18 @@ func (s *Session) runCompaction(ctx context.Context, branchID string, events []e
 		Kind:      eventlog.KindCompactionComplete,
 		BranchID:  branchID,
 		Meta: map[string]any{
-			"trigger_reason":  reason,
-			"summary_id":      resp.Checkpoint.SummaryID,
-			"blob_ref":        blobRef,
-			"input_events":    resp.Metrics.InputEvents,
-			"output_bytes":    resp.Metrics.OutputBytes,
-			"compression_pct": fmt.Sprintf("%.1f", resp.Metrics.CompressionPct),
-			"input_tokens":    resp.Metrics.InputTokens,
-			"output_tokens":   resp.Metrics.OutputTokens,
+			"trigger_reason":   reason,
+			"summary_id":       resp.Checkpoint.SummaryID,
+			"blob_ref":         blobRef,
+			"input_events":     resp.Metrics.InputEvents,
+			"output_bytes":     resp.Metrics.OutputBytes,
+			"compression_pct":  fmt.Sprintf("%.1f", resp.Metrics.CompressionPct),
+			"input_tokens":     resp.Metrics.InputTokens,
+			"output_tokens":    resp.Metrics.OutputTokens,
 			"total_latency_ms": compactLatency.Milliseconds(),
-			"chunk_count":     resp.Metrics.ChunkCount,
-			"merge_pass":      resp.Metrics.MergePass,
-			"leaves_in_ast":   len(resp.AST.Leaves),
+			"chunk_count":      resp.Metrics.ChunkCount,
+			"merge_pass":       resp.Metrics.MergePass,
+			"leaves_in_ast":    len(resp.AST.Leaves),
 		},
 	}
 	_ = s.backendAppendEvent(ctx, completeEvent)

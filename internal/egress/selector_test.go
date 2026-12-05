@@ -225,3 +225,39 @@ func TestSelectWithExplanationBoundsExcludedSamples(t *testing.T) {
 		t.Fatalf("unexpected dominant exclusion counts: %#v", explanation.DominantExclusionReasons)
 	}
 }
+
+func TestExcludedRouterRecordsDoNotAgeConversationHistory(t *testing.T) {
+	t.Parallel()
+
+	largeText := strings.Repeat("a", largeTextBytes+50)
+	candidates := []Candidate{
+		{ID: "ans-1", Kind: "turn.agent", IsActiveBranch: true, Text: largeText, BlobRef: "blob://1", FrontierOrdinal: 0},
+	}
+	// Interleave 6 excluded router.decision records + 4 normal turns (total raw ordinal distance = 10 > staleDistance=8,
+	// but non-excluded distance is only 4 <= staleDistance=8).
+	ord := 1
+	for i := 0; i < 6; i++ {
+		candidates = append(candidates, Candidate{
+			ID:              "rt-" + string(rune('a'+i)),
+			Kind:            "router.decision",
+			IsActiveBranch:  true,
+			FrontierOrdinal: ord,
+		})
+		ord++
+	}
+	for i := 0; i < 4; i++ {
+		candidates = append(candidates, Candidate{
+			ID:              "turn-" + string(rune('a'+i)),
+			Kind:            "turn.user",
+			IsActiveBranch:  true,
+			Text:            "hi",
+			FrontierOrdinal: ord,
+		})
+		ord++
+	}
+
+	selected := Select(candidates)
+	if selected[0].Class != ClassPassthrough || selected[0].Text != largeText {
+		t.Fatalf("excluded router.decision events aged earlier turn: got class=%s textLen=%d", selected[0].Class, len(selected[0].Text))
+	}
+}

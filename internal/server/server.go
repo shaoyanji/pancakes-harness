@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -24,9 +25,10 @@ import (
 	"pancakes-harness/internal/model"
 	"pancakes-harness/internal/preflight"
 	"pancakes-harness/internal/replay"
+	"pancakes-harness/internal/router"
 	"pancakes-harness/internal/runtime"
-	"pancakes-harness/internal/tools"
 	"pancakes-harness/internal/tooling"
+	"pancakes-harness/internal/tools"
 )
 
 // agentCallContractVersion is the contract version for /v1/agent-call responses.
@@ -54,12 +56,18 @@ type Config struct {
 
 	// Preprocessor is the fast ingress sidecar every session shares.
 	Preprocessor runtime.Preprocessor
+
+	// Router is the inference-independent routing unit (decision + tool-call models).
+	Router *router.Router
 }
 
 type Server struct {
 	cfg Config
 
 	inflight *ingressctrl.Inflight
+
+	branchMu    sync.Mutex
+	branchLocks map[string]*sync.Mutex
 
 	consultCounter uint64
 }
@@ -81,7 +89,24 @@ func New(cfg Config) (*Server, error) {
 		cfg.ToolRegistry = tooling.NewRegistry()
 	}
 	cfg.Metrics.SetModes(cfg.BackendMode, cfg.ModelMode)
-	return &Server{cfg: cfg, inflight: ingressctrl.NewInflight()}, nil
+	return &Server{
+		cfg:         cfg,
+		inflight:    ingressctrl.NewInflight(),
+		branchLocks: make(map[string]*sync.Mutex),
+	}, nil
+}
+
+func (s *Server) lockBranch(sessionID, branchID string) func() {
+	key := sessionID + "\x00" + branchID
+	s.branchMu.Lock()
+	mu, ok := s.branchLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.branchLocks[key] = mu
+	}
+	s.branchMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
 }
 
 func (s *Server) Handler() http.Handler {
@@ -90,6 +115,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/metrics", s.handleMetrics)
 	mux.HandleFunc("/v1/turn", s.handleTurn)
 	mux.HandleFunc("/v1/agent-call", s.handleAgentCall)
+	mux.HandleFunc("/v1/route", s.handleRoute)
 	mux.HandleFunc("/v1/branch/fork", s.handleBranchFork)
 	mux.HandleFunc("/v1/session/", s.handleSessionReplay)
 	mux.HandleFunc("/v1/dream", s.handleDream)
@@ -176,6 +202,7 @@ type replayStateResponse struct {
 type healthzResponse struct {
 	OK      bool                 `json:"ok"`
 	Backend backendHealthPayload `json:"backend"`
+	Router  router.Status        `json:"router"`
 }
 
 type backendHealthPayload struct {
@@ -195,12 +222,12 @@ type dreamRequest struct {
 }
 
 type dreamResponse struct {
-	OK              bool               `json:"ok"`
-	Triggered       bool               `json:"triggered"`
-	Result          *dream.DreamResult `json:"result,omitempty"`
-	Reason          string             `json:"reason,omitempty"`
-	DreamCount      int64              `json:"dream_count"`
-	DreamEnabled    bool               `json:"dream_enabled"`
+	OK           bool               `json:"ok"`
+	Triggered    bool               `json:"triggered"`
+	Result       *dream.DreamResult `json:"result,omitempty"`
+	Reason       string             `json:"reason,omitempty"`
+	DreamCount   int64              `json:"dream_count"`
+	DreamEnabled bool               `json:"dream_enabled"`
 }
 
 type errorResponse struct {
@@ -216,7 +243,7 @@ func (s *Server) handleTurn(w http.ResponseWriter, r *http.Request) {
 	const route = "/v1/turn"
 	s.cfg.Metrics.IncRequest(route)
 	started := time.Now()
-	defer s.cfg.Metrics.ObserveLatency("turn_latency_ms", time.Since(started))
+	defer func() { s.cfg.Metrics.ObserveLatency("turn_latency_ms", time.Since(started)) }()
 
 	if r.Method != http.MethodPost {
 		s.cfg.Metrics.IncError(route)
@@ -241,6 +268,9 @@ func (s *Server) handleTurn(w http.ResponseWriter, r *http.Request) {
 	if branch == "" {
 		branch = "main"
 	}
+
+	unlock := s.lockBranch(req.SessionID, branch)
+	defer unlock()
 
 	session, err := s.startSession(req.SessionID, branch)
 	if err != nil {
@@ -270,7 +300,7 @@ func (s *Server) handleAgentCall(w http.ResponseWriter, r *http.Request) {
 	const route = "/v1/agent-call"
 	s.cfg.Metrics.IncRequest(route)
 	started := time.Now()
-	defer s.cfg.Metrics.ObserveLatency("agent_call_latency_ms", time.Since(started))
+	defer func() { s.cfg.Metrics.ObserveLatency("agent_call_latency_ms", time.Since(started)) }()
 
 	if r.Method != http.MethodPost {
 		s.cfg.Metrics.IncError(route)
@@ -440,6 +470,9 @@ func (s *Server) handleAgentCall(w http.ResponseWriter, r *http.Request) {
 		ticket.Complete(out, nil)
 	}
 
+	unlock := s.lockBranch(req.SessionID, branch)
+	defer unlock()
+
 	toolRunner := s.cfg.ToolRunner
 	if !pfResult.AllowTools {
 		toolRunner = nil
@@ -587,7 +620,7 @@ func (s *Server) handleSessionReplay(w http.ResponseWriter, r *http.Request) {
 	const route = "/v1/session/{id}/replay"
 	s.cfg.Metrics.IncRequest(route)
 	started := time.Now()
-	defer s.cfg.Metrics.ObserveLatency("replay_latency_ms", time.Since(started))
+	defer func() { s.cfg.Metrics.ObserveLatency("replay_latency_ms", time.Since(started)) }()
 
 	if r.Method != http.MethodGet {
 		s.cfg.Metrics.IncError(route)
@@ -666,7 +699,54 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 			OK:          status.OK,
 			Diagnostics: diags,
 		},
+		Router: s.cfg.Router.Status(),
 	})
+}
+
+func (s *Server) handleRoute(w http.ResponseWriter, r *http.Request) {
+	const route = "/v1/route"
+	s.cfg.Metrics.IncRequest(route)
+	started := time.Now()
+	defer func() { s.cfg.Metrics.ObserveLatency("route_latency_ms", time.Since(started)) }()
+
+	if r.Method != http.MethodPost {
+		s.cfg.Metrics.IncError(route)
+		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+		return
+	}
+	if s.cfg.Router == nil {
+		s.cfg.Metrics.IncError(route)
+		writeJSONError(w, http.StatusServiceUnavailable, "router_not_configured", "router unit is not configured")
+		return
+	}
+	const maxRouteRequestBytes = 64 * 1024
+	r.Body = http.MaxBytesReader(w, r.Body, maxRouteRequestBytes)
+	var req router.RouteInput
+	if err := decodeJSONBody(r, &req); err != nil {
+		s.cfg.Metrics.IncError(route)
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "request_too_large", "route request body exceeds 64KiB limit")
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	req.Question = strings.TrimSpace(req.Question)
+	if req.Question == "" {
+		s.cfg.Metrics.IncError(route)
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "question is required")
+		return
+	}
+	ctx, cancel := s.requestContext(r.Context())
+	defer cancel()
+	decision, err := s.cfg.Router.Route(ctx, req)
+	if err != nil {
+		s.cfg.Metrics.IncError(route)
+		writeJSONError(w, http.StatusInternalServerError, "route_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, decision)
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
@@ -684,7 +764,7 @@ func (s *Server) handleDream(w http.ResponseWriter, r *http.Request) {
 	const route = "/v1/dream"
 	s.cfg.Metrics.IncRequest(route)
 	started := time.Now()
-	defer s.cfg.Metrics.ObserveLatency("dream_latency_ms", time.Since(started))
+	defer func() { s.cfg.Metrics.ObserveLatency("dream_latency_ms", time.Since(started)) }()
 
 	if r.Method != http.MethodPost {
 		s.cfg.Metrics.IncError(route)
@@ -788,6 +868,7 @@ func (s *Server) startSessionWithRunner(sessionID, defaultBranchID string, runne
 		ModelHeaders:    s.cfg.ModelHeaders,
 		Metrics:         s.cfg.Metrics,
 		Preprocessor:    s.cfg.Preprocessor,
+		Router:          s.cfg.Router,
 	})
 }
 
@@ -920,6 +1001,11 @@ func (s *Server) findTrace(sessionID, branchID string) agentCallTrace {
 	var trace agentCallTrace
 	for i := len(events) - 1; i >= 0; i-- {
 		e := events[i]
+		if e.Kind == eventlog.KindTurnUser {
+			// Do not cross into a previous turn's model calls (e.g. when the
+			// router short-circuited this turn before inference).
+			break
+		}
 		if trace.PacketEventID == "" && e.Kind == eventlog.KindPacketSent {
 			trace.PacketEventID = e.ID
 		}
