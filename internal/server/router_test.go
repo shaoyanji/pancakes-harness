@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"pancakes-harness/internal/backend"
+	"pancakes-harness/internal/eventlog"
 	"pancakes-harness/internal/model"
 	"pancakes-harness/internal/router"
 )
@@ -91,5 +94,55 @@ func TestPostRouteUnconfiguredReturns503(t *testing.T) {
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 when router unconfigured, got %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPostRouteRejectsOversizedBody(t *testing.T) {
+	t.Parallel()
+
+	mem := backend.NewMemoryBackend()
+	r := router.New(router.Config{DecisionModel: router.RuleDecisionModel{}})
+	srv, err := New(Config{
+		Backend:      mem,
+		ModelAdapter: model.MockAdapter{},
+		Router:       r,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	oversized := `{"question":"` + strings.Repeat("a", 70*1024) + `"}`
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/route", strings.NewReader(oversized))
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized route body, got %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestFindTraceStopsAtCurrentTurnUserMessage(t *testing.T) {
+	t.Parallel()
+
+	mem := backend.NewMemoryBackend()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	events := []eventlog.Event{
+		{ID: "u1", SessionID: "s1", BranchID: "b1", TS: now, Kind: eventlog.KindTurnUser},
+		{ID: "p1", SessionID: "s1", BranchID: "b1", TS: now, Kind: eventlog.KindPacketSent},
+		{ID: "r1", SessionID: "s1", BranchID: "b1", TS: now, Kind: eventlog.KindResponseReceived},
+		// Second turn short-circuited by router: no packet.sent or response.received.
+		{ID: "u2", SessionID: "s1", BranchID: "b1", TS: now, Kind: eventlog.KindTurnUser},
+		{ID: "rt2", SessionID: "s1", BranchID: "b1", TS: now, Kind: eventlog.KindRouterDecision},
+	}
+	for _, ev := range events {
+		if err := mem.AppendEvent(ctx, ev); err != nil {
+			t.Fatalf("AppendEvent: %v", err)
+		}
+	}
+
+	srv := newTestServer(t, mem)
+	trace := srv.findTrace("s1", "b1")
+	if trace.PacketEventID != "" || trace.ResponseEventID != "" {
+		t.Fatalf("expected empty trace for short-circuited turn, got %+v", trace)
 	}
 }

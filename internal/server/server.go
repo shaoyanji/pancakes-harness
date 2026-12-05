@@ -719,9 +719,16 @@ func (s *Server) handleRoute(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "router_not_configured", "router unit is not configured")
 		return
 	}
+	const maxRouteRequestBytes = 64 * 1024
+	r.Body = http.MaxBytesReader(w, r.Body, maxRouteRequestBytes)
 	var req router.RouteInput
 	if err := decodeJSONBody(r, &req); err != nil {
 		s.cfg.Metrics.IncError(route)
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "request_too_large", "route request body exceeds 64KiB limit")
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
@@ -994,6 +1001,11 @@ func (s *Server) findTrace(sessionID, branchID string) agentCallTrace {
 	var trace agentCallTrace
 	for i := len(events) - 1; i >= 0; i-- {
 		e := events[i]
+		if e.Kind == eventlog.KindTurnUser {
+			// Do not cross into a previous turn's model calls (e.g. when the
+			// router short-circuited this turn before inference).
+			break
+		}
 		if trace.PacketEventID == "" && e.Kind == eventlog.KindPacketSent {
 			trace.PacketEventID = e.ID
 		}
