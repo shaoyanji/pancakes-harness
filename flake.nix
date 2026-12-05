@@ -102,7 +102,15 @@
           versionPattern = ".*const version = \"([0-9][^\"]*)\".*";
         };
 
-        # The test suite builds the sources once and runs go test over all packages.
+        vox = mkBinary {
+          pname = "pancakes-harness-vox";
+          subPackage = "cmd/vox";
+          binaryName = "vox";
+          versionFile = ./cmd/vox/main.go;
+          versionPattern = ".*releaseVersion = \"([0-9][^\"]*)\".*";
+        };
+
+        # The test suite builds the sources once and runs go vet + go test over all packages.
         tests = let
           version = readVersion {
             file = ./cmd/harness/main.go;
@@ -121,6 +129,7 @@
               runHook preCheck
               export HOME="$TMPDIR"
               export GOCACHE="$TMPDIR/go-cache"
+              go vet ./...
               go test -p 1 ./...
               runHook postCheck
             '';
@@ -142,6 +151,7 @@
           harness = harness;
           demo-cli = demoCli;
           dream = dream;
+          vox = vox;
         };
 
         apps = {
@@ -159,6 +169,11 @@
             type = "app";
             program = "${dream}/bin/dream-daemon";
             meta = dream.meta;
+          };
+          vox = {
+            type = "app";
+            program = "${vox}/bin/vox";
+            meta = vox.meta;
           };
         };
 
@@ -179,6 +194,7 @@
           harness = harness;
           demo-cli = demoCli;
           dream = dream;
+          vox = vox;
           tests = tests;
         };
       }

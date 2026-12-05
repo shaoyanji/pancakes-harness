@@ -628,4 +628,16 @@ unavailable logprobs; a strict majority selects, with the Engine gates unchanged
 Calls remain stateless, bounded, rate-spaced and covered by local HTTP fixtures.
 The jev/cpg paths and missing-lane behavior remain the default.
 
-Do not build yet: multi-turn planning, tool synthesis, or a second router role.
+## Inference-Independent Router Unit & Full Reconciliation (`v0.4.0`)
+
+Supersedes the earlier deferral of a unified router role: decision models and tool-call models now live in a dedicated `internal/router` unit completely decoupled from the main inference adapter (`internal/model`).
+
+Build:
+
+- `internal/router` — standalone `Router`, `ToolCaller` (`NeedleToolCaller`, `ReplayToolCaller`, `HTTPToolCaller`, `StaticToolCaller`), and `DecisionModel` (`JevDecisionModel`, `HTTPDecisionModel`, `RuleDecisionModel`, `FixedDecisionModel`) with validation-before-confidence, confidence/margin gates, write-safety gate, optional `tooling.Gate` AST validation, and 14,336-byte HTTP envelope enforcement.
+- `internal/eventlog` & `internal/egress` — durable `router.decision` spine events excluded from outbound inference packets alongside `preprocess.`, `compaction.`, and `ast.`.
+- `internal/runtime` & `internal/server` — optional router integration in `HandleUserTurn`, standalone `POST /v1/route` endpoint (never invokes inference), `/healthz` router status, and per-branch locking to eliminate concurrent cross-bleed.
+- `cmd/harness` — `harness route` standalone CLI subcommand and `-router-*` / `HARNESS_ROUTER_*` configuration (`v0.4.0`).
+- `internal/vox` — delegates routing and safety gates to `internal/router` while preserving CLI and chat-lane compatibility.
+- `flake.nix` — builds and checks all four binaries (`harness`, `vox`, `dream`, `demo-cli`) and runs `go vet ./...` + `go test -p 1 ./...`.
+- `SPEC.md` — authoritative reconciled specification for `v0.4.0`.

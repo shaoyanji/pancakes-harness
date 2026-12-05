@@ -301,7 +301,7 @@ func TestRecordedRoundReplaysThroughTheLoop(t *testing.T) {
 	engine := vox.Engine{
 		Manifest: vox.Manifest{Tools: []vox.Tool{{
 			Name:     "host_name",
-			Command:  []string{"hostname"},
+			Command:  []string{"uname", "-n"},
 			ReadOnly: true,
 		}}},
 		Caller:   vox.ReplayCaller{Path: filepath.Join("testdata", "needle-hostname.json")},

@@ -146,7 +146,7 @@ func TestRunHelpPrintsUsage(t *testing.T) {
 	if exit != 0 {
 		t.Fatalf("exit=%d stderr=%q", exit, stderr.String())
 	}
-	if got := stdout.String(); !strings.Contains(got, "Usage:") || !strings.Contains(got, "Local-first context and egress kernel.") {
+	if got := stdout.String(); !strings.Contains(got, "Usage:") || !strings.Contains(got, "Local-first context, routing, and egress kernel.") {
 		t.Fatalf("unexpected help output: %q", got)
 	}
 }
@@ -160,7 +160,22 @@ func TestRunVersionPrintsRelease(t *testing.T) {
 	if exit != 0 {
 		t.Fatalf("exit=%d stderr=%q", exit, stderr.String())
 	}
-	if got := strings.TrimSpace(stdout.String()); got != "pancakes-harness 0.3.1" {
+	if got := strings.TrimSpace(stdout.String()); got != "pancakes-harness "+releaseVersion {
 		t.Fatalf("unexpected version output: %q", got)
+	}
+}
+
+func TestRunRouteStandaloneWithoutInference(t *testing.T) {
+	t.Parallel()
+
+	stdout := &bytes.Buffer{}
+	stderr := &bytes.Buffer{}
+	exit := run([]string{"route", "-router-mode", "local", "summarize current status"}, strings.NewReader(""), stdout, stderr, func(string) string { return "" })
+	if exit != 0 {
+		t.Fatalf("exit=%d stderr=%q", exit, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, `"action": "direct_inference"`) || !strings.Contains(out, `"decision_model": "local-rule"`) {
+		t.Fatalf("unexpected route output: %s", out)
 	}
 }

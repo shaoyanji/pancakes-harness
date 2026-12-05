@@ -178,6 +178,10 @@ func isNeverEgressKind(kind string) bool {
 	if strings.HasPrefix(k, "audit.") {
 		return true
 	}
+	// Spine-only operational records (v0.3.1+ / v0.4.0+): never egress.
+	if strings.HasPrefix(k, "preprocess.") || strings.HasPrefix(k, "compaction.") || strings.HasPrefix(k, "ast.") || strings.HasPrefix(k, "router.") {
+		return true
+	}
 	return false
 }
 
