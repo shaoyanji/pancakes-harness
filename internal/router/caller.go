@@ -217,10 +217,7 @@ func (h HTTPToolCaller) Propose(ctx context.Context, prompt string, catalog Cata
 	if timeout <= 0 {
 		timeout = DefaultToolCallerTimeout
 	}
-	client := h.Client
-	if client == nil {
-		client = &http.Client{Timeout: timeout}
-	}
+	client := noRedirectClient(h.Client, timeout)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return ProposedCall{}, false, fmt.Errorf("build http caller request: %w", err)

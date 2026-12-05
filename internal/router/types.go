@@ -9,9 +9,27 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
+	"time"
 )
+
+// noRedirectClient returns a shallow copy of base (or a new client) that never
+// follows HTTP redirects, preventing 307/308 redirects from resending payloads
+// with longer request lines that could bypass the 14,336-byte envelope budget.
+func noRedirectClient(base *http.Client, timeout time.Duration) *http.Client {
+	var c http.Client
+	if base != nil {
+		c = *base
+	} else {
+		c.Timeout = timeout
+	}
+	c.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &c
+}
 
 // MaxEnvelopeBytes mirrors the harness's non-negotiable 14,336-byte outbound
 // wire budget for any remote HTTP router call.

@@ -231,3 +231,41 @@ func TestReplayToolCallerFixture(t *testing.T) {
 		t.Fatalf("unexpected replay decision: %+v", dec)
 	}
 }
+
+func TestUncertainNoToolDecisionConfirmsInsteadOfEscalating(t *testing.T) {
+	r := New(Config{
+		DecisionModel: FixedDecisionModel{Label: "c1", Probability: 0.45, Margin: 0.05},
+	})
+	dec, err := r.Route(context.Background(), RouteInput{Question: "ambiguous request"})
+	if err != nil {
+		t.Fatalf("Route: %v", err)
+	}
+	if dec.Action != ActionConfirm {
+		t.Fatalf("expected confirm when no-tool escalate verdict is below confidence gate, got %s", dec.Action)
+	}
+}
+
+func TestHTTPModelsDoNotFollowRedirects(t *testing.T) {
+	redirectHits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirected" {
+			redirectHits++
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.Redirect(w, r, "/redirected", http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+
+	caller := HTTPToolCaller{Endpoint: srv.URL + "/call"}
+	if _, _, err := caller.Propose(context.Background(), "hello", testCatalog()); err == nil {
+		t.Fatal("expected error on 307 redirect from HTTPToolCaller")
+	}
+	decision := HTTPDecisionModel{Endpoint: srv.URL + "/decide"}
+	if _, err := decision.Decide(context.Background(), DecisionRequest{Question: "hello", Choices: []Choice{{Label: "c0", Text: "a"}}}); err == nil {
+		t.Fatal("expected error on 307 redirect from HTTPDecisionModel")
+	}
+	if redirectHits != 0 {
+		t.Fatalf("expected 0 redirect hits, got %d", redirectHits)
+	}
+}

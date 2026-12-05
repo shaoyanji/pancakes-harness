@@ -145,10 +145,7 @@ func (h HTTPDecisionModel) Decide(ctx context.Context, req DecisionRequest) (Ver
 	if timeout <= 0 {
 		timeout = DefaultDecisionTimeout
 	}
-	client := h.Client
-	if client == nil {
-		client = &http.Client{Timeout: timeout}
-	}
+	client := noRedirectClient(h.Client, timeout)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return Verdict{}, fmt.Errorf("build http decision request: %w", err)

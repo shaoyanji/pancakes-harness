@@ -247,11 +247,6 @@ func (r *Router) routeWithoutCall(
 	out.Lane = lane
 	out.Verdict = verdict
 
-	if lane == LaneEscalate {
-		out.Action = ActionEscalate
-		out.Reason = "no tool call, and decision model requested escalation"
-		return finalize(out), nil
-	}
 	if !r.confident(verdict) {
 		out.Checks = append(out.Checks, Check{
 			Rule:   "confidence_gate",
@@ -263,6 +258,11 @@ func (r *Router) routeWithoutCall(
 		return finalize(out), nil
 	}
 	out.Checks = append(out.Checks, Check{Rule: "confidence_gate", OK: true})
+	if lane == LaneEscalate {
+		out.Action = ActionEscalate
+		out.Reason = "no tool call, and decision model requested escalation"
+		return finalize(out), nil
+	}
 	out.Action = ActionDirectInference
 	return finalize(out), nil
 }
