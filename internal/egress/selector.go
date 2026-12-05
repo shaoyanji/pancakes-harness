@@ -20,12 +20,32 @@ func SelectWithExplanation(candidates []Candidate) ([]Selected, Explanation) {
 	if len(candidates) == 0 {
 		return nil, Explanation{}
 	}
-	latestOrdinal := candidates[len(candidates)-1].FrontierOrdinal
+	// Find the latest non-excluded candidate and count excluded spine-only
+	// operational records (router.*, consult.*, preprocess.*, compaction.*,
+	// ast.*, etc.) after each candidate so they never artificially age
+	// earlier conversation turns.
+	latestIdx := len(candidates) - 1
+	for i := len(candidates) - 1; i >= 0; i-- {
+		if !isNeverEgressKind(candidates[i].Kind) && !isDebugNeverKind(candidates[i].Kind) {
+			latestIdx = i
+			break
+		}
+	}
+	latestOrdinal := candidates[latestIdx].FrontierOrdinal
+	excludedAfter := make([]int, len(candidates))
+	excludedSoFar := 0
+	for i := latestIdx - 1; i >= 0; i-- {
+		if isNeverEgressKind(candidates[i+1].Kind) || isDebugNeverKind(candidates[i+1].Kind) {
+			excludedSoFar++
+		}
+		excludedAfter[i] = excludedSoFar
+	}
+
 	out := make([]Selected, 0, len(candidates))
 	var explanation Explanation
 	includedCounts := make(map[ReasonCode]int)
 	excludedCounts := make(map[ReasonCode]int)
-	for _, c := range candidates {
+	for i, c := range candidates {
 		sel := Selected{
 			ID:              c.ID,
 			Kind:            c.Kind,
@@ -95,7 +115,7 @@ func SelectWithExplanation(candidates []Candidate) ([]Selected, Explanation) {
 			sel.Class = ClassRefOnly
 			sel.Reason = ReasonCheckpointRef
 			sel.Text = ""
-		case isLargeAndStale(c, latestOrdinal):
+		case isLargeAndStale(c, latestOrdinal, excludedAfter[i]):
 			sel.Class = ClassRefOnly
 			sel.Reason = ReasonBudgetFit
 			sel.Text = ""
@@ -130,11 +150,11 @@ func SelectWithExplanation(candidates []Candidate) ([]Selected, Explanation) {
 	return out, explanation
 }
 
-func isLargeAndStale(c Candidate, latestOrdinal int) bool {
+func isLargeAndStale(c Candidate, latestOrdinal, excludedAfter int) bool {
 	if len(c.Text) <= largeTextBytes {
 		return false
 	}
-	if latestOrdinal-c.FrontierOrdinal <= staleDistance {
+	if (latestOrdinal-c.FrontierOrdinal)-excludedAfter <= staleDistance {
 		return false
 	}
 	return true
