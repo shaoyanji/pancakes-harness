@@ -1,5 +1,22 @@
 # CHANGELOG
 
+## v0.4.0
+
+Release date: 2026-12-06
+
+`pancakes-harness v0.4.0` introduces an **inference-independent router unit** (`internal/router`), reconciles the repository specification (`SPEC.md`) and Nix flake packaging, and fixes baseline concurrency, `go vet`, and Nix sandbox issues.
+
+Key changes:
+- Added standalone `internal/router` package decoupling `ToolCaller` and `DecisionModel` from `internal/model` inference.
+- Added `POST /v1/route` HTTP endpoint, `/healthz` router status, and `harness route` CLI subcommand that run without constructing or invoking the inference adapter.
+- Integrated optional router pre-check into `internal/runtime` with durable `router.decision` spine events excluded from outbound egress packets.
+- Refactored `internal/vox` to delegate routing and safety gates to `internal/router`.
+- Fixed per-branch concurrency cross-bleed in `internal/server` (`/v1/turn` and `/v1/agent-call`).
+- Fixed 4 `go vet` non-deferred `time.Since` latency calls in `internal/server/server.go`.
+- Fixed Nix sandbox test portability (`uname -n` instead of `hostname` in `internal/vox/vox_test.go`).
+- Added `vox` package/app/check and `go vet ./...` to `flake.nix`.
+- Added authoritative reconciled `SPEC.md` and updated `PLANS.md` and `README.md`.
+
 ## vox v0.2.0
 
 - Add opt-in in-process chat decision and voice lanes, defaulting to APIsFreeLLM

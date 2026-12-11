@@ -1,0 +1,115 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.4.0); defaults to v<releaseVersion> from cmd/harness/main.go"
+        required: false
+        type: string
+      draft:
+        description: "Create as draft release"
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: "Mark as prerelease"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            if [ -z "$TAG" ]; then
+              VER=$(sed -n 's/.*releaseVersion = "\([^"]*\)".*/\1/p' cmd/harness/main.go | head -n1)
+              TAG="v${VER}"
+            fi
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              git checkout --detach "refs/tags/${TAG}"
+            fi
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          TARGET_SHA=$(git rev-parse HEAD)
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "target_sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Run vet and tests
+        run: |
+          go vet ./...
+          go test -p 1 ./...
+
+      - name: Build release archives
+        env:
+          CGO_ENABLED: "0"
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            STAGE="dist/pancakes-harness_${VERSION}_${GOOS}_${GOARCH}"
+            mkdir -p "${STAGE}"
+
+            GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath -ldflags="-s -w" -o "${STAGE}/harness" ./cmd/harness
+            GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath -ldflags="-s -w" -o "${STAGE}/vox" ./cmd/vox
+            GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath -ldflags="-s -w" -o "${STAGE}/dream-daemon" ./cmd/dream
+            GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath -ldflags="-s -w" -o "${STAGE}/demo-cli" ./cmd/demo-cli
+
+            cp README.md SPEC.md CHANGELOG.md tools.example.json "${STAGE}/"
+            tar -C dist -czf "dist/pancakes-harness_${VERSION}_${GOOS}_${GOARCH}.tar.gz" "pancakes-harness_${VERSION}_${GOOS}_${GOARCH}"
+            rm -rf "${STAGE}"
+          done
+
+          (cd dist && sha256sum *.tar.gz > checksums.txt)
+          cat dist/checksums.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          TARGET_SHA: ${{ steps.meta.outputs.target_sha }}
+        run: |
+          set -euo pipefail
+          FLAGS=(--generate-notes --title "pancakes-harness ${TAG}" --target "${TARGET_SHA}")
+          if [ "${{ inputs.draft }}" = "true" ]; then
+            FLAGS+=(--draft)
+          fi
+          if [ "${{ inputs.prerelease }}" = "true" ]; then
+            FLAGS+=(--prerelease)
+          fi
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/*.tar.gz dist/checksums.txt --clobber
+          else
+            gh release create "${TAG}" dist/*.tar.gz dist/checksums.txt "${FLAGS[@]}"
+          fi

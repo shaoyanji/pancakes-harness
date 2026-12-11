@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -22,10 +24,11 @@ import (
 	"pancakes-harness/internal/metrics"
 	"pancakes-harness/internal/model"
 	"pancakes-harness/internal/preprocess"
+	"pancakes-harness/internal/router"
 	"pancakes-harness/internal/runtime"
 	"pancakes-harness/internal/server"
-	"pancakes-harness/internal/tools"
 	"pancakes-harness/internal/tooling"
+	"pancakes-harness/internal/tools"
 )
 
 const (
@@ -57,17 +60,35 @@ const (
 	envPreprocessMode      = "HARNESS_PREPROCESS"
 	envNeedlePython        = "NEEDLE_PYTHON"
 	envNeedleBridge        = "NEEDLE_BRIDGE"
+
+	// v0.4.0 router unit env vars (independent of inference)
+	envRouterMode             = "HARNESS_ROUTER_MODE"
+	envRouterTools            = "HARNESS_ROUTER_TOOLS"
+	envRouterDecisionEndpoint = "HARNESS_ROUTER_DECISION_ENDPOINT"
+	envRouterCallerEndpoint   = "HARNESS_ROUTER_CALLER_ENDPOINT"
+	envRouterJevBin           = "HARNESS_ROUTER_JEV_BIN"
+	envRouterJevProvider      = "HARNESS_ROUTER_JEV_PROVIDER"
+	envRouterNeedleEngine     = "HARNESS_ROUTER_NEEDLE_ENGINE"
+	envRouterNeedleWeights    = "HARNESS_ROUTER_NEEDLE_WEIGHTS"
+	envRouterReplay           = "HARNESS_ROUTER_REPLAY"
+	envRouterMinProb          = "HARNESS_ROUTER_MIN_PROB"
+	envRouterMinMargin        = "HARNESS_ROUTER_MIN_MARGIN"
+	envRouterAllowWrite       = "HARNESS_ROUTER_ALLOW_WRITE"
+	envRouterAuthHeader       = "HARNESS_ROUTER_AUTH_HEADER"
+	envRouterAuthKey          = "HARNESS_ROUTER_AUTH_KEY"
+	envRouterBearer           = "HARNESS_ROUTER_BEARER_TOKEN"
 )
 
 var (
-	errEmptyPrompt          = errors.New("prompt is required (provide argv text or stdin)")
-	errConflictingAuth      = errors.New("set either auth key/header or bearer token, not both")
-	errUnsupportedModelMode = errors.New("unsupported model mode")
-	errUnsupportedBackend   = errors.New("unsupported backend mode")
+	errEmptyPrompt           = errors.New("prompt is required (provide argv text or stdin)")
+	errConflictingAuth       = errors.New("set either auth key/header or bearer token, not both")
+	errUnsupportedModelMode  = errors.New("unsupported model mode")
+	errUnsupportedBackend    = errors.New("unsupported backend mode")
 	errUnsupportedPreprocess = errors.New("unsupported preprocess mode")
+	errUnsupportedRouterMode = errors.New("unsupported router mode")
 )
 
-const releaseVersion = "0.3.1"
+const releaseVersion = "0.4.0"
 
 type launcherConfig struct {
 	modelMode      string
@@ -98,6 +119,22 @@ type launcherConfig struct {
 	preprocessMode string
 	needlePython   string
 	needleBridge   string
+
+	// v0.4.0 inference-independent router unit: "off" (default) | "local" | "jev" | "http"
+	routerMode             string
+	routerTools            string
+	routerDecisionEndpoint string
+	routerCallerEndpoint   string
+	routerJevBin           string
+	routerJevProvider      string
+	routerNeedleEngine     string
+	routerNeedleWeights    string
+	routerReplay           string
+	routerMinProb          float64
+	routerMinMargin        float64
+	routerAllowWrite       bool
+	routerAuthHeader       string
+	routerAuthValue        string
 }
 
 type serveConfig struct {
@@ -116,15 +153,26 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 		return 0
 	}
 	if shouldShowHelp(args) {
-		if len(args) > 0 && strings.EqualFold(strings.TrimSpace(args[0]), "serve") {
-			fmt.Fprint(stdout, serveUsage())
-		} else {
-			fmt.Fprint(stdout, mainUsage())
+		if len(args) > 0 {
+			switch strings.ToLower(strings.TrimSpace(args[0])) {
+			case "serve":
+				fmt.Fprint(stdout, serveUsage())
+				return 0
+			case "route":
+				fmt.Fprint(stdout, routeUsage())
+				return 0
+			}
 		}
+		fmt.Fprint(stdout, mainUsage())
 		return 0
 	}
-	if len(args) > 0 && strings.EqualFold(strings.TrimSpace(args[0]), "serve") {
-		return runServe(args[1:], stdout, stderr, getenv)
+	if len(args) > 0 {
+		switch strings.ToLower(strings.TrimSpace(args[0])) {
+		case "serve":
+			return runServe(args[1:], stdout, stderr, getenv)
+		case "route":
+			return runRoute(args[1:], stdin, stdout, stderr, getenv)
+		}
 	}
 	return runOneShot(args, stdin, stdout, stderr, getenv)
 }
@@ -148,6 +196,12 @@ func runOneShot(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv
 		return 2
 	}
 
+	routerUnit, err := buildRouter(cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "router error: %v\n", err)
+		return 2
+	}
+
 	s, err := runtime.StartSession(runtime.Config{
 		SessionID:       cfg.sessionID,
 		DefaultBranchID: cfg.branchID,
@@ -155,6 +209,7 @@ func runOneShot(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv
 		ModelAdapter:    adapter,
 		ToolRunner:      tools.NewRunner(nil),
 		ModelHeaders:    buildModelHeaders(cfg),
+		Router:          routerUnit,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "start session: %v\n", err)
@@ -220,22 +275,29 @@ func runServe(args []string, stdout, stderr io.Writer, getenv func(string) strin
 		fmt.Fprintf(stdout, "preprocess: %s sidecar (local)\n", cfg.launcher.preprocessMode)
 	}
 
+	routerUnit, err := buildRouter(cfg.launcher)
+	if err != nil {
+		fmt.Fprintf(stderr, "router error: %v\n", err)
+		return 2
+	}
+
 	metricsReg := metrics.NewRegistry()
 
 	api, err := server.New(server.Config{
-		Backend:      b,
-		ModelAdapter: adapter,
-		ToolRunner:   tools.NewRunner(nil),
-		ModelHeaders: buildModelHeaders(cfg.launcher),
-		Timeout:      cfg.launcher.modelTimeout,
-		Metrics:      metricsReg,
-		BackendMode:  cfg.launcher.backendMode,
-		ModelMode:    cfg.launcher.modelMode,
+		Backend:       b,
+		ModelAdapter:  adapter,
+		ToolRunner:    tools.NewRunner(nil),
+		ModelHeaders:  buildModelHeaders(cfg.launcher),
+		Timeout:       cfg.launcher.modelTimeout,
+		Metrics:       metricsReg,
+		BackendMode:   cfg.launcher.backendMode,
+		ModelMode:     cfg.launcher.modelMode,
 		MemoryManager: memMgr,
 		DreamDaemon:   dreamDaemon,
 		AuditConfig:   auditCfg,
 		ToolRegistry:  toolReg,
 		Preprocessor:  sidecar,
+		Router:        routerUnit,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "server init error: %v\n", err)
@@ -298,6 +360,10 @@ type parsedFlags struct {
 }
 
 func parseLauncherFlags(args []string, getenv func(string) string) (parsedFlags, error) {
+	return parseLauncherFlagsWithMode(args, getenv, false)
+}
+
+func parseLauncherFlagsWithMode(args []string, getenv func(string) string, routeOnly bool) (parsedFlags, error) {
 	defaultTimeout, err := parseDurationOrDefault(getenv(envModelTimeout), 10*time.Second)
 	if err != nil {
 		return parsedFlags{}, err
@@ -334,6 +400,22 @@ func parseLauncherFlags(args []string, getenv func(string) string) (parsedFlags,
 	needlePythonDefault := strings.TrimSpace(getenv(envNeedlePython))
 	needleBridgeDefault := strings.TrimSpace(getenv(envNeedleBridge))
 
+	routerModeDefault := stringOrDefault(getenv(envRouterMode), "off")
+	routerToolsDefault := strings.TrimSpace(getenv(envRouterTools))
+	routerDecisionEndpointDefault := strings.TrimSpace(getenv(envRouterDecisionEndpoint))
+	routerCallerEndpointDefault := strings.TrimSpace(getenv(envRouterCallerEndpoint))
+	routerJevBinDefault := strings.TrimSpace(getenv(envRouterJevBin))
+	routerJevProviderDefault := strings.TrimSpace(getenv(envRouterJevProvider))
+	routerNeedleEngineDefault := strings.TrimSpace(getenv(envRouterNeedleEngine))
+	routerNeedleWeightsDefault := strings.TrimSpace(getenv(envRouterNeedleWeights))
+	routerReplayDefault := strings.TrimSpace(getenv(envRouterReplay))
+	routerMinProbDefault := parseFloatOrDefault(getenv(envRouterMinProb), router.DefaultMinProbability)
+	routerMinMarginDefault := parseFloatOrDefault(getenv(envRouterMinMargin), router.DefaultMinMargin)
+	routerAllowWriteDefault := parseBoolOrDefault(getenv(envRouterAllowWrite), false)
+	routerAuthHeaderDefault := stringOrDefault(getenv(envRouterAuthHeader), "Authorization")
+	routerAuthKeyDefault := strings.TrimSpace(getenv(envRouterAuthKey))
+	routerBearerDefault := strings.TrimSpace(getenv(envRouterBearer))
+
 	fs := flag.NewFlagSet("harness", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 
@@ -366,6 +448,22 @@ func parseLauncherFlags(args []string, getenv func(string) string) (parsedFlags,
 	needlePython := needlePythonDefault
 	needleBridge := needleBridgeDefault
 
+	routerMode := routerModeDefault
+	routerTools := routerToolsDefault
+	routerDecisionEndpoint := routerDecisionEndpointDefault
+	routerCallerEndpoint := routerCallerEndpointDefault
+	routerJevBin := routerJevBinDefault
+	routerJevProvider := routerJevProviderDefault
+	routerNeedleEngine := routerNeedleEngineDefault
+	routerNeedleWeights := routerNeedleWeightsDefault
+	routerReplay := routerReplayDefault
+	routerMinProb := routerMinProbDefault
+	routerMinMargin := routerMinMarginDefault
+	routerAllowWrite := routerAllowWriteDefault
+	routerAuthHeader := routerAuthHeaderDefault
+	routerAuthKey := routerAuthKeyDefault
+	routerBearer := routerBearerDefault
+
 	fs.StringVar(&modelMode, "model-mode", modelModeDefault, "model adapter mode: mock|http|ollama")
 	fs.StringVar(&modelEndpoint, "model-endpoint", modelEndpointDefault, "HTTP model endpoint URL")
 	fs.StringVar(&modelAuthHeader, "model-auth-header", modelAuthHeaderDefault, "HTTP auth header name")
@@ -397,6 +495,23 @@ func parseLauncherFlags(args []string, getenv func(string) string) (parsedFlags,
 	fs.StringVar(&needlePython, "needle-python", needlePythonDefault, "python interpreter for the needle bridge")
 	fs.StringVar(&needleBridge, "needle-bridge", needleBridgeDefault, "path to scripts/needle_bridge.py")
 
+	// v0.4.0 inference-independent router unit
+	fs.StringVar(&routerMode, "router-mode", routerModeDefault, "router unit mode: off|local|jev|http")
+	fs.StringVar(&routerTools, "router-tools", routerToolsDefault, "tool catalog JSON path for router unit")
+	fs.StringVar(&routerDecisionEndpoint, "router-decision-endpoint", routerDecisionEndpointDefault, "HTTP decision model endpoint")
+	fs.StringVar(&routerCallerEndpoint, "router-caller-endpoint", routerCallerEndpointDefault, "HTTP tool-call model endpoint")
+	fs.StringVar(&routerJevBin, "router-jev-bin", routerJevBinDefault, "jev-decide binary path")
+	fs.StringVar(&routerJevProvider, "router-jev-provider", routerJevProviderDefault, "jev-decide provider name")
+	fs.StringVar(&routerNeedleEngine, "router-needle-engine", routerNeedleEngineDefault, "needle3 engine binary path")
+	fs.StringVar(&routerNeedleWeights, "router-needle-weights", routerNeedleWeightsDefault, "needle3 weights file path")
+	fs.StringVar(&routerReplay, "router-replay", routerReplayDefault, "recorded tool-call JSON fixture path")
+	fs.Float64Var(&routerMinProb, "router-min-prob", routerMinProbDefault, "router minimum decision probability")
+	fs.Float64Var(&routerMinMargin, "router-min-margin", routerMinMarginDefault, "router minimum decision margin")
+	fs.BoolVar(&routerAllowWrite, "router-allow-write", routerAllowWriteDefault, "allow non-read-only tools in router")
+	fs.StringVar(&routerAuthHeader, "router-auth-header", routerAuthHeaderDefault, "HTTP auth header name for router endpoints")
+	fs.StringVar(&routerAuthKey, "router-auth-key", routerAuthKeyDefault, "HTTP auth header value for router endpoints")
+	fs.StringVar(&routerBearer, "router-bearer-token", routerBearerDefault, "HTTP bearer token for router endpoints")
+
 	if err := fs.Parse(args); err != nil {
 		return parsedFlags{}, err
 	}
@@ -413,30 +528,53 @@ func parseLauncherFlags(args []string, getenv func(string) string) (parsedFlags,
 	sessionID = strings.TrimSpace(sessionID)
 	branchID = strings.TrimSpace(branchID)
 
-	if modelMode != "mock" && modelMode != "http" && modelMode != "ollama" {
-		return parsedFlags{}, fmt.Errorf("%w: %q", errUnsupportedModelMode, modelMode)
+	routerMode = strings.ToLower(strings.TrimSpace(routerMode))
+	if routerMode == "" {
+		routerMode = "off"
 	}
-	if backendMode != "memory" && backendMode != "xs" {
-		return parsedFlags{}, fmt.Errorf("%w: %q", errUnsupportedBackend, backendMode)
+	if routerMode != "off" && routerMode != "local" && routerMode != "jev" && routerMode != "http" {
+		return parsedFlags{}, fmt.Errorf("%w: %q", errUnsupportedRouterMode, routerMode)
 	}
-	preprocessMode = strings.ToLower(strings.TrimSpace(preprocessMode))
-	if preprocessMode == "" {
-		preprocessMode = "off"
+	if routerMode == "http" && strings.TrimSpace(routerDecisionEndpoint) == "" {
+		return parsedFlags{}, errors.New("router decision endpoint is required when router-mode=http")
 	}
-	if preprocessMode != "off" && preprocessMode != "needle" {
-		return parsedFlags{}, fmt.Errorf("%w: %q", errUnsupportedPreprocess, preprocessMode)
-	}
-	if preprocessMode == "needle" && needleBridge == "" {
-		return parsedFlags{}, fmt.Errorf("needle bridge is required when preprocess=%s (set %s)", preprocessMode, envNeedleBridge)
-	}
-	if modelMode == "http" && modelEndpoint == "" {
-		return parsedFlags{}, errors.New("model endpoint is required in http mode")
-	}
-	if modelMode == "ollama" && ollamaModel == "" {
-		return parsedFlags{}, errors.New("ollama model is required in ollama mode")
-	}
-	if modelBearer != "" && modelAuthKey != "" {
+	routerAuthHeader = strings.TrimSpace(routerAuthHeader)
+	routerAuthKey = strings.TrimSpace(routerAuthKey)
+	routerBearer = strings.TrimSpace(routerBearer)
+	if routerBearer != "" && routerAuthKey != "" {
 		return parsedFlags{}, errConflictingAuth
+	}
+	routerAuthValue := routerAuthKey
+	if routerBearer != "" {
+		routerAuthValue = "Bearer " + routerBearer
+	}
+
+	if !routeOnly {
+		if modelMode != "mock" && modelMode != "http" && modelMode != "ollama" {
+			return parsedFlags{}, fmt.Errorf("%w: %q", errUnsupportedModelMode, modelMode)
+		}
+		if backendMode != "memory" && backendMode != "xs" {
+			return parsedFlags{}, fmt.Errorf("%w: %q", errUnsupportedBackend, backendMode)
+		}
+		preprocessMode = strings.ToLower(strings.TrimSpace(preprocessMode))
+		if preprocessMode == "" {
+			preprocessMode = "off"
+		}
+		if preprocessMode != "off" && preprocessMode != "needle" {
+			return parsedFlags{}, fmt.Errorf("%w: %q", errUnsupportedPreprocess, preprocessMode)
+		}
+		if preprocessMode == "needle" && needleBridge == "" {
+			return parsedFlags{}, fmt.Errorf("needle bridge is required when preprocess=%s (set %s)", preprocessMode, envNeedleBridge)
+		}
+		if modelMode == "http" && modelEndpoint == "" {
+			return parsedFlags{}, errors.New("model endpoint is required in http mode")
+		}
+		if modelMode == "ollama" && ollamaModel == "" {
+			return parsedFlags{}, errors.New("ollama model is required in ollama mode")
+		}
+		if modelBearer != "" && modelAuthKey != "" {
+			return parsedFlags{}, errConflictingAuth
+		}
 	}
 
 	authValue := modelAuthKey
@@ -446,29 +584,43 @@ func parseLauncherFlags(args []string, getenv func(string) string) (parsedFlags,
 
 	return parsedFlags{
 		launcher: launcherConfig{
-			modelMode:      modelMode,
-			modelEndpoint:  modelEndpoint,
-			modelTimeout:   modelTimeout,
-			ollamaEndpoint: ollamaEndpoint,
-			ollamaModel:    ollamaModel,
-			authHeader:     modelAuthHeader,
-			authValue:      authValue,
-			backendMode:    backendMode,
-			xsCommand:      xsCommand,
-			sessionID:      sessionID,
-			branchID:       branchID,
-			dreamEnabled:        dreamEnabled,
-			dreamInactivityHrs:  dreamInactivityHrs,
-			dreamMinSessions:    dreamMinSessions,
-			dreamTopicDir:       dreamTopicDir,
-			maxTokensPerConsult: maxTokensPerConsult,
-			autoTerminateAudit:  autoTerminateAudit,
-			memoryIndexSize:     memoryIndexSize,
-			compactionTurns:     compactionTurns,
-			compactionRatio:     compactionRatio,
-			preprocessMode:      preprocessMode,
-			needlePython:        needlePython,
-			needleBridge:        needleBridge,
+			modelMode:              modelMode,
+			modelEndpoint:          modelEndpoint,
+			modelTimeout:           modelTimeout,
+			ollamaEndpoint:         ollamaEndpoint,
+			ollamaModel:            ollamaModel,
+			authHeader:             modelAuthHeader,
+			authValue:              authValue,
+			backendMode:            backendMode,
+			xsCommand:              xsCommand,
+			sessionID:              sessionID,
+			branchID:               branchID,
+			dreamEnabled:           dreamEnabled,
+			dreamInactivityHrs:     dreamInactivityHrs,
+			dreamMinSessions:       dreamMinSessions,
+			dreamTopicDir:          dreamTopicDir,
+			maxTokensPerConsult:    maxTokensPerConsult,
+			autoTerminateAudit:     autoTerminateAudit,
+			memoryIndexSize:        memoryIndexSize,
+			compactionTurns:        compactionTurns,
+			compactionRatio:        compactionRatio,
+			preprocessMode:         preprocessMode,
+			needlePython:           needlePython,
+			needleBridge:           needleBridge,
+			routerMode:             routerMode,
+			routerTools:            strings.TrimSpace(routerTools),
+			routerDecisionEndpoint: strings.TrimSpace(routerDecisionEndpoint),
+			routerCallerEndpoint:   strings.TrimSpace(routerCallerEndpoint),
+			routerJevBin:           strings.TrimSpace(routerJevBin),
+			routerJevProvider:      strings.TrimSpace(routerJevProvider),
+			routerNeedleEngine:     strings.TrimSpace(routerNeedleEngine),
+			routerNeedleWeights:    strings.TrimSpace(routerNeedleWeights),
+			routerReplay:           strings.TrimSpace(routerReplay),
+			routerMinProb:          routerMinProb,
+			routerMinMargin:        routerMinMargin,
+			routerAllowWrite:       routerAllowWrite,
+			routerAuthHeader:       routerAuthHeader,
+			routerAuthValue:        routerAuthValue,
 		},
 		bindAddr:      strings.TrimSpace(serveBind),
 		port:          servePort,
@@ -606,7 +758,7 @@ func buildMemoryManager(cfg launcherConfig) *memory.Manager {
 		indexSize = 1024
 	}
 	return memory.NewManager(memory.Config{
-		TopicDir:       cfg.dreamTopicDir,
+		TopicDir:        cfg.dreamTopicDir,
 		MaxIndexEntries: indexSize,
 	})
 }
@@ -670,9 +822,114 @@ func buildAuditConfig(cfg launcherConfig) audit.Config {
 		maxTokens = 16000
 	}
 	return audit.Config{
-		MaxTokensPerConsult:        maxTokens,
+		MaxTokensPerConsult:          maxTokens,
 		AutoTerminateOnAuditComplete: cfg.autoTerminateAudit,
 	}
+}
+
+func buildRouter(cfg launcherConfig) (*router.Router, error) {
+	if cfg.routerMode == "" || cfg.routerMode == "off" {
+		return nil, nil
+	}
+	var catalog router.Catalog
+	if cfg.routerTools != "" {
+		var err error
+		catalog, err = router.LoadCatalog(cfg.routerTools)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var caller router.ToolCaller
+	switch {
+	case cfg.routerReplay != "":
+		caller = router.ReplayToolCaller{Path: cfg.routerReplay}
+	case cfg.routerCallerEndpoint != "":
+		caller = router.HTTPToolCaller{
+			Endpoint:     cfg.routerCallerEndpoint,
+			APIKey:       cfg.routerAuthValue,
+			APIKeyHeader: cfg.routerAuthHeader,
+			Timeout:      cfg.modelTimeout,
+		}
+	case cfg.routerNeedleEngine != "" && cfg.routerNeedleWeights != "":
+		caller = router.NeedleToolCaller{
+			Engine:  cfg.routerNeedleEngine,
+			Weights: cfg.routerNeedleWeights,
+		}
+	}
+
+	var decision router.DecisionModel
+	switch cfg.routerMode {
+	case "local":
+		decision = router.RuleDecisionModel{}
+	case "jev":
+		bin := cfg.routerJevBin
+		if bin == "" {
+			bin, _ = exec.LookPath("jev-decide")
+		}
+		decision = router.JevDecisionModel{
+			Bin:      bin,
+			Provider: cfg.routerJevProvider,
+		}
+	case "http":
+		decision = router.HTTPDecisionModel{
+			Endpoint:     cfg.routerDecisionEndpoint,
+			APIKey:       cfg.routerAuthValue,
+			APIKeyHeader: cfg.routerAuthHeader,
+			Timeout:      cfg.modelTimeout,
+		}
+	default:
+		return nil, fmt.Errorf("%w: %q", errUnsupportedRouterMode, cfg.routerMode)
+	}
+
+	return router.New(router.Config{
+		Catalog:       catalog,
+		ToolCaller:    caller,
+		DecisionModel: decision,
+		Policy: router.Policy{
+			MinProbability: cfg.routerMinProb,
+			MinMargin:      cfg.routerMinMargin,
+			AllowWrite:     cfg.routerAllowWrite,
+		},
+	}), nil
+}
+
+// runRoute executes the router unit directly without constructing any backend
+// or inference model adapter.
+func runRoute(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(string) string) int {
+	parsed, err := parseLauncherFlagsWithMode(args, getenv, true)
+	if err != nil {
+		fmt.Fprintf(stderr, "config error: %v\n", err)
+		return 2
+	}
+	if parsed.launcher.routerMode == "" || parsed.launcher.routerMode == "off" {
+		parsed.launcher.routerMode = "local"
+	}
+	prompt, err := readPrompt(parsed.remainingArgs, stdin)
+	if err != nil {
+		fmt.Fprintf(stderr, "config error: %v\n", err)
+		return 2
+	}
+	r, err := buildRouter(parsed.launcher)
+	if err != nil {
+		fmt.Fprintf(stderr, "router error: %v\n", err)
+		return 2
+	}
+	ctx := context.Background()
+	var cancel context.CancelFunc
+	if parsed.launcher.modelTimeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, parsed.launcher.modelTimeout)
+		defer cancel()
+	}
+	decision, err := r.Route(ctx, router.RouteInput{Question: prompt})
+	if err != nil {
+		fmt.Fprintf(stderr, "route failed: %v\n", err)
+		return 1
+	}
+	enc := json.NewEncoder(stdout)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(decision)
+	return 0
 }
 
 func shouldShowHelp(args []string) bool {
@@ -696,16 +953,17 @@ func shouldShowVersion(args []string) bool {
 }
 
 func mainUsage() string {
-	return `pancakes-harness 0.3.1
+	return `pancakes-harness ` + releaseVersion + `
 
-Local-first context and egress kernel.
-It reconstructs local consult context, shapes a bounded model-facing artifact, preserves replayable branch state, and exposes a thin ingress API.
+Local-first context, routing, and egress kernel.
+It reconstructs local consult context, routes requests through an inference-independent router unit (decision + tool-call models), shapes a bounded model-facing artifact, preserves replayable branch state, and exposes a thin ingress API.
 It is intentionally not the full agent execution/control plane.
 
 Usage:
   harness [flags] <prompt>
   harness [flags] < <prompt-file>
   harness serve [flags]
+  harness route [flags] <question>
 
 One-shot flags:
   -model-mode string
@@ -732,6 +990,10 @@ One-shot flags:
         session id
   -branch-id string
         branch id
+  -router-mode string
+        inference-independent router mode: off|local|jev|http
+  -router-tools string
+        tool catalog JSON path for the router unit
 
 Serve flags:
   -bind string
@@ -741,13 +1003,14 @@ Serve flags:
 
 Examples:
   harness -model-mode mock "hello harness"
+  harness route -router-mode local -router-tools tools.example.json "what is this machine's hostname"
   harness serve -model-mode ollama -ollama-model qwen3:0.6b
   harness -version
 `
 }
 
 func serveUsage() string {
-	return `pancakes-harness 0.3.1
+	return `pancakes-harness ` + releaseVersion + `
 
 Usage:
   harness serve [flags]
@@ -787,9 +1050,60 @@ Flags:
         python interpreter for the needle bridge
   -needle-bridge string
         path to scripts/needle_bridge.py
+  -router-mode string
+        inference-independent router unit: off|local|jev|http
+  -router-tools string
+        tool catalog JSON path for router unit
+  -router-decision-endpoint string
+        HTTP decision model endpoint (when router-mode=http)
+  -router-caller-endpoint string
+        HTTP tool-call model endpoint
+  -router-jev-bin string
+        jev-decide binary path (when router-mode=jev)
+  -router-jev-provider string
+        jev-decide provider name
+  -router-replay string
+        recorded tool-call JSON fixture path
 
 Example:
   harness serve -model-mode ollama -ollama-model qwen3:0.6b -bind 127.0.0.1 -port 8080
-  harness serve -model-mode mock -preprocess needle -needle-bridge scripts/needle_bridge.py
+  harness serve -model-mode mock -router-mode local -router-tools tools.example.json
+`
+}
+
+func routeUsage() string {
+	return `pancakes-harness ` + releaseVersion + `
+
+Usage:
+  harness route [flags] <question>
+
+Runs the inference-independent router unit (decision model + tool-call model)
+and prints the RouteDecision JSON without invoking any inference adapter.
+
+Flags:
+  -router-mode string
+        decision backend: local|jev|http (default local)
+  -router-tools string
+        tool catalog JSON path
+  -router-decision-endpoint string
+        HTTP decision model endpoint
+  -router-caller-endpoint string
+        HTTP tool-call model endpoint
+  -router-jev-bin string
+        jev-decide binary path
+  -router-jev-provider string
+        jev-decide provider name
+  -router-needle-engine string
+        needle3 engine binary path
+  -router-needle-weights string
+        needle3 weights file path
+  -router-replay string
+        recorded tool-call JSON fixture path
+  -router-min-prob float
+        minimum decision probability (default 0.8)
+  -router-min-margin float
+        minimum decision margin (default 0.15)
+  -router-allow-write
+        allow non-read-only tools
 `
 }
