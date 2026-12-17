@@ -161,3 +161,12 @@ func TestScratchLifecycle(t *testing.T) {
 		t.Errorf("failed build left files: %v, %v", files, err)
 	}
 }
+
+func TestSingleCharacterKeywords(t *testing.T) {
+	idx := index(t, turn("code", "C language"), turn("db", "数据库"), turn("number", "version 7"))
+	for keyword, want := range map[string]string{"C": "code", "库": "db", "7": "number"} {
+		if got := search(t, idx, keyword); len(got) != 1 || got[0].ID != want {
+			t.Errorf("%q returned %v", keyword, got)
+		}
+	}
+}

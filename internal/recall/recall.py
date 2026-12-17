@@ -15,14 +15,16 @@ CJK = r"\u3040-\u30ff\u3400-\u9fff"
 RUNS = re.compile(rf"([{CJK}]+)|([^\W_{CJK}]+)")
 
 
-def terms(text):
+def terms(text, *, indexing=False):
     text = unicodedata.normalize("NFC", text.casefold())
     # Overlapping pairs allow lookup inside unsegmented Chinese/Japanese text.
     for pairs, word in RUNS.findall(text):
         if word:
-            if len(word) > 1 and word not in STOP:
+            if word not in STOP and (len(word) > 1 or word.isalpha() or indexing or text.strip() == word):
                 yield word
         else:
+            if indexing or len(pairs) == 1:
+                yield from pairs
             for i in range(len(pairs) - 1):
                 yield pairs[i:i + 2]
 
@@ -41,7 +43,7 @@ def build(db, rows):
         seen.add(key)
         db.execute("INSERT INTO facts VALUES (?, ?, ?)", (pos, len(body.encode()), body))
         db.executemany("INSERT INTO postings VALUES (?, ?)",
-                       ((term, pos) for term in sorted(set(terms(text)))))
+                       ((term, pos) for term in sorted(set(terms(text, indexing=True)))))
 
 
 def search(db, query):
