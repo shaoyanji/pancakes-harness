@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"pancakes-harness/internal/eventlog"
+	"pancakes-harness/internal/modelhttp"
 )
 
 // GeminiConfig configures the Gemini compaction adapter.
@@ -114,7 +115,7 @@ func (a *GeminiAdapter) Compact(ctx context.Context, events []eventlog.Serialize
 		httpReq.Header.Set("x-goog-api-key", a.cfg.APIKey)
 	}
 
-	resp, err := a.client.Do(httpReq)
+	resp, err := modelhttp.Do(a.client, httpReq)
 	if err != nil {
 		return CompactionResult{}, fmt.Errorf("gemini request failed: %w", err)
 	}
@@ -171,7 +172,7 @@ func (a *GeminiAdapter) CompactWithCustomPrompts(
 		httpReq.Header.Set("x-goog-api-key", a.cfg.APIKey)
 	}
 
-	resp, err := a.client.Do(httpReq)
+	resp, err := modelhttp.Do(a.client, httpReq)
 	if err != nil {
 		return nil, 0, 0, 0, fmt.Errorf("merge request failed: %w", err)
 	}

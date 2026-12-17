@@ -30,7 +30,7 @@ The system must support:
 
 - The chatbot is **locally stateful, remotely stateless**.
 - Full transcript shipping is forbidden by default.
-- Every outbound request must stay below **14,336 bytes total**, including request line, headers, and JSON body.
+- Every outbound HTTP model request must fit in **14,336 bytes total**, including request line, headers, and JSON body. Local Unix socket RPC applies a separate packet limit.
 - The branch/context graph is the source of truth.
 - Branch forks are pointer-based, not transcript copies.
 - Large content is stored locally and referenced compactly.
@@ -235,7 +235,9 @@ Requirements:
 
 ## Packet budget enforcement
 
-Constants:
+Local JSON-RPC measures the selected packet against its own configurable byte limit (default 65,536). Both transports follow the same compaction stages.
+
+HTTP constants:
 
 - `MAX_ENVELOPE_BYTES = 14336`
 - `SAFETY_MARGIN_BYTES = 768`

@@ -13,7 +13,7 @@ This repository provides a thin core that:
 - persists session/branch/consult state locally
 - routes requests through an **inference-independent router unit** (`internal/router`) with pluggable decision models and tool-call models
 - rebuilds context from local state
-- assembles model-bound packets under a strict envelope budget (14,336 bytes)
+- assembles small model packets with a 14,336-byte HTTP cap and a separate local RPC limit
 - exposes a small local HTTP API (`/v1/route`, `/v1/turn`, `/v1/agent-call`, replay/health/metrics)
 
 Release line: `v0.4.0` (see [`SPEC.md`](SPEC.md) for the authoritative reconciled specification).
@@ -64,7 +64,8 @@ The reason taxonomy stays compact and deterministic. This is explainable egress 
 ## Architectural Invariants
 
 - Locally stateful, remotely stateless.
-- Outbound model request budget is hard-capped at 14,336 bytes (request line + headers + body).
+- Outbound HTTP model requests fit in 14,336 bytes including the request line, headers and encoded body. This includes Ollama's schema and prompts.
+- Local JSON-RPC uses a configurable packet limit. Every transport starts from the same selected working set and compacts only under pressure.
 - Source of truth is local event/branch graph, not provider context window.
 - Branches are pointer-based (not transcript copies).
 - Packet assembly/compaction is deterministic.
@@ -78,6 +79,24 @@ The reason taxonomy stays compact and deterministic. This is explainable egress 
 ```bash
 CGO_ENABLED=0 go run ./cmd/harness -model-mode mock "hello harness"
 ```
+
+### Local JSON-RPC inference
+
+Point the CLI or `harness serve` at a running Unix socket model service.
+
+```bash
+harness -model-mode rpc -model-endpoint /run/user/1000/model.sock -rpc-packet-bytes 65536 "hello"
+```
+
+The limit defaults to 64 KiB and counts the selected UTF-8 JSON packet in
+`params`. Each connection carries one newline-terminated JSON-RPC 2.0 request
+and reply. The service implements `model.statelessCall` and returns a structured
+model response in `result`, for example
+`{"jsonrpc":"2.0","id":1,"result":{"decision":"answer","answer":"Hello"}}`.
+The harness supplies the client. The model service runs separately.
+
+This option controls the main inference adapter. Hermes planning, HTTP
+classification and HTTP tool binding each use the HTTP limit independently.
 
 ### Hermes planner with local SQL recall
 

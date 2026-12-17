@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"pancakes-harness/internal/modelhttp"
 )
 
 const (
@@ -86,12 +88,8 @@ func (c *ChatClient) complete(ctx context.Context, prompt string) (string, error
 		if c.Key != "" {
 			req.Header.Set("Authorization", "Bearer "+c.Key)
 		}
-		// Leave room for net/http's transport headers within the wire budget.
-		if len(body)+len(req.URL.String())+len(c.Key)+512 > 14336 {
-			return "", fmt.Errorf("chat request exceeds 14336-byte budget")
-		}
 		c.last = now()
-		resp, err := client.Do(req)
+		resp, err := modelhttp.Do(client, req)
 		if err != nil {
 			return "", err
 		}

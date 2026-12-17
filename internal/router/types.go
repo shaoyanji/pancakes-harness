@@ -9,31 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"strings"
-	"time"
+
+	"pancakes-harness/internal/assembler"
+	"pancakes-harness/internal/modelhttp"
 )
 
-// noRedirectClient returns a shallow copy of base (or a new client) that never
-// follows HTTP redirects, preventing 307/308 redirects from resending payloads
-// with longer request lines that could bypass the 14,336-byte envelope budget.
-func noRedirectClient(base *http.Client, timeout time.Duration) *http.Client {
-	var c http.Client
-	if base != nil {
-		c = *base
-	} else {
-		c.Timeout = timeout
-	}
-	c.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-	return &c
-}
-
-// MaxEnvelopeBytes mirrors the harness's non-negotiable 14,336-byte outbound
-// wire budget for any remote HTTP router call.
-const MaxEnvelopeBytes = 14336
+const MaxEnvelopeBytes = assembler.MaxEnvelopeBytes
 
 const (
 	DefaultMinProbability = 0.8
@@ -69,7 +52,7 @@ var (
 	ErrUnknownTool     = errors.New("tool-call model named a tool not in the catalog")
 	ErrMissingArg      = errors.New("tool call is missing a required argument")
 	ErrUngrounded      = errors.New("tool-call model flagged an argument as ungrounded")
-	ErrBudgetExceeded  = errors.New("router request exceeds 14336-byte envelope budget")
+	ErrBudgetExceeded  = modelhttp.ErrBudgetExceeded
 )
 
 // ToolSpec declares one tool visible to the router's tool-call model.

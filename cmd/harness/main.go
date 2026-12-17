@@ -100,6 +100,7 @@ type launcherConfig struct {
 	modelMode      string
 	modelEndpoint  string
 	modelTimeout   time.Duration
+	rpcPacketBytes int
 	ollamaEndpoint string
 	ollamaModel    string
 	authHeader     string
@@ -451,6 +452,7 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 	ollamaEndpoint := ollamaEndpointDefault
 	ollamaModel := ollamaModelDefault
 	modelTimeout := defaultTimeout
+	var rpcPacketBytes int
 	backendMode := backendModeDefault
 	xsCommand := xsCommandDefault
 	sessionID := sessionIDDefault
@@ -496,11 +498,12 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 	routerAuthKey := routerAuthKeyDefault
 	routerBearer := routerBearerDefault
 
-	fs.StringVar(&modelMode, "model-mode", modelModeDefault, "model adapter mode: mock|http|ollama")
-	fs.StringVar(&modelEndpoint, "model-endpoint", modelEndpointDefault, "HTTP model endpoint URL")
+	fs.StringVar(&modelMode, "model-mode", modelModeDefault, "model adapter mode: mock|http|ollama|rpc")
+	fs.StringVar(&modelEndpoint, "model-endpoint", modelEndpointDefault, "HTTP model URL or absolute Unix socket path for rpc")
 	fs.StringVar(&modelAuthHeader, "model-auth-header", modelAuthHeaderDefault, "HTTP auth header name")
 	fs.StringVar(&modelAuthKey, "model-auth-key", modelAuthKeyDefault, "HTTP auth header value")
 	fs.StringVar(&modelBearer, "model-bearer-token", modelBearerDefault, "HTTP bearer token (sent as Bearer token)")
+	fs.IntVar(&rpcPacketBytes, "rpc-packet-bytes", model.DefaultRPCPacketBytes, "maximum JSON packet bytes for local RPC")
 	fs.DurationVar(&modelTimeout, "model-timeout", defaultTimeout, "model call timeout (e.g. 10s)")
 	fs.StringVar(&ollamaEndpoint, "ollama-endpoint", ollamaEndpointDefault, "Ollama API base URL")
 	fs.StringVar(&ollamaModel, "ollama-model", ollamaModelDefault, "Ollama model name")
@@ -610,7 +613,7 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 	}
 
 	if !routeOnly {
-		if modelMode != "mock" && modelMode != "http" && modelMode != "ollama" {
+		if modelMode != "mock" && modelMode != "http" && modelMode != "ollama" && modelMode != "rpc" {
 			return parsedFlags{}, fmt.Errorf("%w: %q", errUnsupportedModelMode, modelMode)
 		}
 		if backendMode != "memory" && backendMode != "xs" {
@@ -647,6 +650,7 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 			modelMode:              modelMode,
 			modelEndpoint:          modelEndpoint,
 			modelTimeout:           modelTimeout,
+			rpcPacketBytes:         rpcPacketBytes,
 			ollamaEndpoint:         ollamaEndpoint,
 			ollamaModel:            ollamaModel,
 			authHeader:             modelAuthHeader,
@@ -732,6 +736,8 @@ func buildAdapter(cfg launcherConfig) (model.Adapter, error) {
 				return []byte(`{"decision":"answer","answer":"demo response"}`), nil
 			},
 		}, nil
+	case "rpc":
+		return model.NewRPCAdapter(cfg.modelEndpoint, cfg.rpcPacketBytes, cfg.modelTimeout)
 	case "http":
 		return model.NewHTTPAdapter(model.HTTPConfig{
 			Endpoint:     cfg.modelEndpoint,
@@ -1078,9 +1084,11 @@ Usage:
 
 One-shot flags:
   -model-mode string
-        model adapter mode: mock|http|ollama
+        model adapter mode: mock|http|ollama|rpc
   -model-endpoint string
-        HTTP model endpoint URL
+        HTTP model URL or absolute Unix socket path for rpc
+  -rpc-packet-bytes int
+        maximum JSON packet bytes for local RPC (default 65536)
   -model-auth-header string
         HTTP auth header name
   -model-auth-key string
@@ -1140,9 +1148,11 @@ Usage:
 
 Flags:
   -model-mode string
-        model adapter mode: mock|http|ollama
+        model adapter mode: mock|http|ollama|rpc
   -model-endpoint string
-        HTTP model endpoint URL
+        HTTP model URL or absolute Unix socket path for rpc
+  -rpc-packet-bytes int
+        maximum JSON packet bytes for local RPC (default 65536)
   -model-auth-header string
         HTTP auth header name
   -model-auth-key string

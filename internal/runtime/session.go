@@ -278,12 +278,12 @@ func (s *Session) handleUserTurn(ctx context.Context, branchID, text, externalCo
 		lastSelected = append(lastSelected[:0], selected...)
 		lastExplanation = explanation
 		s.observeEnvelopeBytes(packet.Measurement.EnvelopeBytes)
-		s.observeBodyBytes(len(packet.BodyJSON))
+		s.observeBodyBytes(packet.Measurement.BodyBytes)
 		s.incCompactionStage(packet.Stage)
 
 		// Report budget pressure to compaction scheduler
 		if s.scheduler != nil {
-			budgetRatio := float64(packet.Measurement.EnvelopeBytes) / float64(assembler.MaxEnvelopeBytes)
+			budgetRatio := float64(packet.Measurement.EnvelopeBytes) / float64(model.BudgetFor(s.modelAdapter).Limit())
 			s.scheduler.RecordBudgetPressure(budgetRatio)
 		}
 
@@ -303,6 +303,8 @@ func (s *Session) handleUserTurn(ctx context.Context, branchID, text, externalCo
 			Meta: map[string]any{
 				"compact_stage":           strconv.Itoa(packet.Stage),
 				"envelope_bytes":          strconv.Itoa(packet.Measurement.EnvelopeBytes),
+				"adapter":                 s.modelAdapter.Name(),
+				"byte_budget":             model.BudgetFor(s.modelAdapter).Limit(),
 				"external_context_status": packet.ExternalContextStatus,
 				"external_context_bytes":  strconv.Itoa(packet.ExternalContextBytes),
 			},
@@ -565,7 +567,8 @@ func (s *Session) assembleForBranch(ctx context.Context, branchID, externalConte
 		working = append(working, item)
 	}
 
-	packet, assembleErr := assembler.Assemble(assembler.Request{
+	budget := model.BudgetFor(s.modelAdapter)
+	packet, assembleErr := budget.Assemble(assembler.Request{
 		Method:  "POST",
 		Path:    "/v1/responses",
 		Headers: append([]assembler.Header(nil), s.modelHeaders...),
@@ -577,6 +580,9 @@ func (s *Session) assembleForBranch(ctx context.Context, branchID, externalConte
 		},
 	})
 	if assembleErr != nil {
+		if !errors.Is(assembleErr, assembler.ErrPacketRejectedBudget) {
+			return assembler.Result{}, nil, egress.Explanation{}, assembleErr
+		}
 		rej := eventlog.Event{
 			ID:        s.nextEventID("packet.rejected"),
 			SessionID: s.id,
@@ -603,6 +609,8 @@ func (s *Session) assembleForBranch(ctx context.Context, branchID, externalConte
 		Meta: map[string]any{
 			"compact_stage":           strconv.Itoa(packet.Stage),
 			"envelope_bytes":          strconv.Itoa(packet.Measurement.EnvelopeBytes),
+			"adapter":                 s.modelAdapter.Name(),
+			"byte_budget":             budget.Limit(),
 			"external_context_status": packet.ExternalContextStatus,
 			"external_context_bytes":  strconv.Itoa(packet.ExternalContextBytes),
 		},

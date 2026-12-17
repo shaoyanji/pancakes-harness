@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -17,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"pancakes-harness/internal/assembler"
+	"pancakes-harness/internal/modelhttp"
 )
 
 const maxResponseBytes = 128 << 10
@@ -34,16 +34,6 @@ type Result struct {
 type Client struct {
 	providers []provider
 	allowPaid bool
-}
-
-// Keep the actual HTTP/1.1 serialization identical to Request.Write. No proxy
-// rewriting, HTTP/2 negotiation, or injected Accept-Encoding header. RoundTrip
-// performs just one exchange and never follows a redirect.
-var transport = &http.Transport{
-	TLSNextProto:           map[string]func(string, *tls.Conn) http.RoundTripper{},
-	DisableCompression:     true,
-	MaxResponseHeaderBytes: 32 << 10,
-	IdleConnTimeout:        30 * time.Second,
 }
 
 func New(allowPaid bool) *Client {
@@ -156,19 +146,14 @@ func (p provider) request(ctx context.Context, prompt, key string) (*http.Reques
 	if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
-	var wire bytes.Buffer
-	if err := req.Write(&wire); err != nil {
-		return nil, 0, err
-	}
-	// Write consumed and closed the body. Replay the exact same bytes.
-	req.Body, err = req.GetBody()
-	return req, wire.Len(), err
+	m, err := modelhttp.Measure(req)
+	return req, m.EnvelopeBytes, err
 }
 
 func exchange(req *http.Request, stream bool) string {
 	ctx, cancel := context.WithTimeout(req.Context(), 12*time.Second)
 	defer cancel()
-	resp, err := transport.RoundTrip(req.WithContext(ctx))
+	resp, err := modelhttp.Do(&http.Client{}, req.WithContext(ctx))
 	if err != nil {
 		return ""
 	}

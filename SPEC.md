@@ -34,12 +34,12 @@ Non-negotiable invariants:
          │  ┌──────────────┐ ┌─────────────┐  │   │                                    │
          │  │ ToolCaller   │ │ Decision    │  │   │  - Event Spine + Branch DAG        │
          │  │ (propose)    │ │ Model (lane)│  │   │  - Per-branch serialization lock   │
-         │  └──────┬───────┘ └──────┬──────┘  │   │  - Deterministic 14,336B assembler │
+         │  └──────┬───────┘ └──────┬──────┘  │   │  - Transport-aware assembly       │
          │         └────────┬───────┘         │   │  - Spine-only egress filtering     │
          │                  ▼                 │   │  - Optional Preprocess + Compactor │
          │    Deterministic Safety Gates:     │   │  - Main Inference Adapter          │
          │    1. Validation before confidence │   │    (internal/model: mock|http|     │
-         │    2. Multi-call escalation        │   │     ollama)                        │
+         │    2. Multi-call escalation        │   │     ollama|rpc)                    │
          │    3. Optional tooling.Gate AST    │   └────────────────────────────────────┘
          │    4. Prob/margin confidence gate  │
          │    5. Write-safety gate            │
@@ -182,6 +182,28 @@ budget across labelled files. Taskfiles are trusted local configuration.
 `vox` delegates its routing and safety gates directly to `internal/router` (`voxCallerAdapter` and `voxDecisionAdapter`) rather than maintaining a duplicate router implementation. Its CLI contract (`ask`, `decide`, `say`, `tools`, `doctor`), exit codes, chat transport (`VOX_DECISION=chat`, `VOX_VOICE=chat`), and voice fallback behavior remain backward-compatible.
 
 ---
+
+### Outbound model transport
+
+The outbound adapter selects the budget independently of CLI or HTTP ingress.
+HTTP assembly measures the encoded body, including any Ollama wrapper, with
+768 bytes of headroom. The transport checks the serialized HTTP/1.1 request
+against 14,336 bytes before sending and disables redirect replay. Hermes and
+other HTTP model lanes enforce the same hard ceiling independently.
+
+`-model-mode rpc` requires an absolute Unix socket path in `-model-endpoint`.
+Each connection carries a newline-delimited JSON-RPC 2.0 call to
+`model.statelessCall`, ID 1. The named parameters are the selected packet.
+`-rpc-packet-bytes` is a positive limit on those bytes (default 65,536),
+excluding RPC framing. The peer returns a matching ID and a structured model
+response in `result` within a 1 MiB response line. Timeout or cancellation
+closes the connection. Both transports use deterministic compaction and reject
+irreducible oversize packets.
+
+Packet candidate and sent events add `adapter` and `byte_budget` metadata.
+`envelope_bytes` counts HTTP request bytes or RPC parameter bytes. The consult
+manifest records the active budget and measures the manifest itself in
+`actual_bytes`.
 
 ## 3. CLI and HTTP Surfaces
 

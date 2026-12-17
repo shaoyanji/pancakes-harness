@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"pancakes-harness/internal/modelhttp"
 )
 
 // ToolCaller proposes at most one validated tool call from a prompt and a
@@ -215,15 +217,14 @@ func (h HTTPToolCaller) Propose(ctx context.Context, prompt string, catalog Cata
 	if header == "" {
 		header = "Authorization"
 	}
-	// Reserve 512 bytes for HTTP request line and standard headers.
-	if len(payload)+len(endpoint)+len(header)+len(h.APIKey)+512 > MaxEnvelopeBytes {
-		return ProposedCall{}, false, fmt.Errorf("%w: tool caller payload=%d bytes", ErrBudgetExceeded, len(payload))
-	}
 	timeout := h.Timeout
 	if timeout <= 0 {
 		timeout = DefaultToolCallerTimeout
 	}
-	client := noRedirectClient(h.Client, timeout)
+	client := h.Client
+	if client == nil {
+		client = &http.Client{Timeout: timeout}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return ProposedCall{}, false, fmt.Errorf("build http caller request: %w", err)
@@ -232,7 +233,7 @@ func (h HTTPToolCaller) Propose(ctx context.Context, prompt string, catalog Cata
 	if h.APIKey != "" {
 		req.Header.Set(header, h.APIKey)
 	}
-	resp, err := client.Do(req)
+	resp, err := modelhttp.Do(client, req)
 	if err != nil {
 		return ProposedCall{}, false, fmt.Errorf("http caller: %w", err)
 	}
