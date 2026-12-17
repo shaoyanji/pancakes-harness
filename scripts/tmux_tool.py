@@ -94,11 +94,11 @@ def capture(args):
     # Scrollback is capped in the server config. Join wrapped rows before
     # selecting logical lines, including long lines in narrow panes.
     output = tmux("capture-pane", "-p", "-J", "-t", pane, "-S", "-")
-    output = "\n".join(line.rstrip(" ") for line in output.split("\n")).rstrip("\n")
+    output = output.rstrip("\n")
     # tmux 3.2 places a fixed exit notice on the last screen row. Without
     # removing it, the blank rows before it can push short jobs out of the tail.
     if not state.endswith(" running"):
-        output = re.sub(r"\nPane is dead \((?:status|signal) .*\)$", "", output).rstrip("\n")
+        output = re.sub(r"\nPane is dead \((?:status|signal) .*\) *$", "", output).rstrip("\n")
     tail = "\n".join(output.split("\n")[-lines:]).encode()
     prefix = state + "\n"
     omitted = len(prefix.encode()) + len(tail) > MAX_BYTES

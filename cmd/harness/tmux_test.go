@@ -94,14 +94,14 @@ func TestTmuxLifecycle(t *testing.T) {
 		t.Fatal(got)
 	}
 	capture := map[string]any{"pane": "%0", "wait_seconds": 3, "lines": 1}
-	if got := w.run(t, "capture", capture); got != "%0 exited=0\nfixture ready" {
+	if got := w.run(t, "capture", capture); strings.TrimRight(got, " ") != "%0 exited=0\nfixture ready" {
 		t.Fatalf("completed pane: %q", got)
 	}
 	if err := os.WriteFile(filepath.Join(w.dir, "answer"), []byte(strings.Repeat("雪", 500)+" done"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	w.run(t, "rerun", map[string]any{"pane": "%0"})
-	if got := w.run(t, "capture", capture); !strings.Contains(got, "[earlier output omitted]") || !strings.HasSuffix(got, "雪 done") || strings.Contains(got, "�") {
+	if got := w.run(t, "capture", capture); !strings.Contains(got, "[earlier output omitted]") || !strings.HasSuffix(strings.TrimRight(got, " "), "雪 done") || strings.Contains(got, "�") {
 		t.Fatalf("rerun tail: %q", got)
 	}
 	if got := w.run(t, "new_window", map[string]any{"session": "$0", "job": "vet"}); got != "$0 @1 %1" {
@@ -123,6 +123,20 @@ func TestTmuxLifecycle(t *testing.T) {
 	w.run(t, "close", map[string]any{"target": "$0"})
 	if got := w.run(t, "list", map[string]any{}); got != "No workspace panes." {
 		t.Fatal(got)
+	}
+}
+
+func TestTmuxCaptureWhitespace(t *testing.T) {
+	w := newTmuxWorkspace(t)
+	// tmux 3.2 pads short rows, so use a line wider than its initial allocation.
+	line := strings.Repeat("x", 30) + "  "
+	if err := os.WriteFile(filepath.Join(w.dir, "answer"), []byte(line), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w.run(t, "new_session", map[string]any{"name": "spaces", "job": "test"})
+	got := w.run(t, "capture", map[string]any{"pane": "%0", "wait_seconds": 3, "lines": 1})
+	if !strings.HasPrefix(got, "%0 exited=0\n"+line) {
+		t.Fatalf("lost trailing spaces: %q", got)
 	}
 }
 
@@ -290,7 +304,7 @@ func TestTmuxRouterTurn(t *testing.T) {
 	}
 	writeCall(`{"function_calls":[{"name":"tmux_capture","arguments":{"pane":"%0","wait_seconds":3,"lines":1}}]}`)
 	read, err := s.HandleUserTurn(ctx, "main", "/tool tmux_capture last line of %0")
-	if err != nil || read.Answer != "%0 exited=0\nfixture ready" || read.PacketEnvelopeBytes != 0 {
+	if err != nil || strings.TrimRight(read.Answer, " ") != "%0 exited=0\nfixture ready" || read.PacketEnvelopeBytes != 0 {
 		t.Fatalf("read: %+v %v", read, err)
 	}
 	events, err := db.ListEventsBySession(ctx, "tmux")
