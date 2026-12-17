@@ -1,6 +1,6 @@
 # pancakes-harness Specification (`v0.4.0`)
 
-Status: **Authoritative reconciled specification** for `pancakes-harness` (`v0.4.0`), `vox` (`v0.2.0`), `dream-daemon` (`v0.1.0`), and `demo-cli`.
+Status: **Authoritative reconciled specification** for `pancakes-harness` (`v0.4.0`), `vox` (`v0.2.0`), `dream-daemon` (`v0.3.1`), and `demo-cli` (`v0.2.4`).
 
 ## 1. Purpose and Core Invariants
 
@@ -74,23 +74,23 @@ The router unit is a first-class, standalone component that owns all **decision-
 1. **Tool proposal (`ToolCaller`)**: if tools are enabled and a `ToolCaller` is configured, sends only the prompt and minimal tool schemas (never full transcripts or harness internals).
 2. **Validation before confidence**:
    - `ErrUnknownTool` or `ErrMissingArg` → **`decline`** immediately regardless of caller score.
-   - `ErrUngrounded` → drops the ungrounded call and falls back to **`direct_inference`** (the caller admitted it could not bind the argument).
+   - `ErrUngrounded` → drops the ungrounded call and routes without a tool proposal.
    - `Calls > 1` → **`escalate`** (multi-call requests belong to a planner, not a single-shot router).
    - `ErrNoToolCaller` → records a failed `tool_caller` check and routes without a tool call.
-3. **Deterministic AST/type gate (optional `tooling.Gate`)**: if attached, validates the proposed call against strict schema/type/AST constraints before consulting the decision model.
+3. **Deterministic AST/type gate (optional `tooling.Gate`)**: if attached, checks the proposed call before consulting the decision model. If the gate abstains, routing continues without a tool proposal.
 4. **Lane classification (`DecisionModel`)**: classifies over bounded choices (`run_tool`, `answer_directly`, `escalate`). A model verdict is a **signal, not authorization**.
-5. **Confidence & margin gate**: if `Probability < MinProbability` (default `0.80`) or `Margin < MinMargin` (default `0.15`), returns **`confirm`**.
+5. **Confidence & margin gate**: if the verdict is not selected, `Probability < MinProbability` (default `0.80`), or `Margin < MinMargin` (default `0.15`), returns **`confirm`**.
 6. **Write-safety gate**: if the chosen tool is not `ReadOnly` and `AllowWrite` is false, returns **`confirm`** even when confidence is high.
 
 #### Route Actions
 
 | Action | Meaning | Runtime Behavior |
 |---|---|---|
-| `execute_tool` | Validated, confident, permitted tool call | Runtime executes tool before inference; `vox` executes tool and passes output to voice |
-| `direct_inference` | No tool needed (or ungrounded fallback) | Proceeds to main inference adapter (`internal/model`) |
+| `execute_tool` | Validated, confident, permitted tool call | Runtime executes the call before inference if the tool runner has the tool; `vox ask` can pass tool output to voice |
+| `direct_inference` | Decision model chose to answer directly | Proceeds to main inference adapter (`internal/model`) |
 | `confirm` | Low confidence/margin or write-safety gate | Short-circuits before main inference; returns confirmation request |
 | `escalate` | Multi-call or decision model chose escalate | Short-circuits before main inference; hands off for planning |
-| `decline` | Unknown tool, missing required arg, or gate rejection | Short-circuits before main inference; refuses invalid call |
+| `decline` | Unknown tool or missing required argument | Short-circuits before main inference; refuses invalid call |
 
 #### Hermes planner
 
@@ -172,14 +172,14 @@ budget across labelled files. Taskfiles are trusted local configuration.
 ### 2.2 Runtime, Consult, and Concurrency (`internal/runtime`, `internal/server`)
 
 - **Branch serialization**: `internal/server` acquires a per-`(session_id, branch_id)` mutex for `/v1/turn` and `/v1/agent-call` to prevent overlapping concurrent requests on the same branch from cross-bleeding answers or racing branch heads.
-- **Consult kernel**: `/v1/agent-call` produces a deterministic consult fingerprint, coalesces concurrent identical requests, attaches explainable selector rationale, and persists a durable `consult.v1` event on the spine.
+- **Consult kernel**: `/v1/agent-call` produces a deterministic consult fingerprint, coalesces concurrent normalized-equivalent requests, attaches explainable selector rationale, and persists durable `consult.resolved` and branch-scoped `consult.unresolved` events with schema version `consult.v1`.
 - **Preprocessing & Compaction**: optional pre-egress summarization (`internal/preprocess`), Fibonacci-tier AST compaction (`internal/compactor`), and background consolidation (`cmd/dream`, `internal/dream`).
 
 ---
 
 ### 2.3 Explainer Layer (`internal/vox`, `cmd/vox`)
 
-`vox` delegates its routing and safety gates directly to `internal/router` (`voxCallerAdapter` and `voxDecisionAdapter`) rather than maintaining a duplicate router implementation. Its CLI contract (`ask`, `decide`, `say`, `tools`, `doctor`), exit codes, chat transport (`VOX_DECISION=chat`, `VOX_VOICE=chat`), and voice fallback behavior remain backward-compatible.
+`vox` delegates its routing and safety gates directly to `internal/router` (`voxCallerAdapter` and `voxDecisionAdapter`) rather than maintaining a duplicate router implementation. Its CLI commands are `ask`, `decide`, `say`, `tools`, `battery`, and `doctor`. Exit codes, chat transport (`VOX_DECISION=chat`, `VOX_VOICE=chat`), and voice fallback behavior remain backward-compatible.
 
 ---
 
@@ -212,27 +212,29 @@ manifest records the active budget and measures the manifest itself in
 | Binary | Package | Role |
 |---|---|---|
 | `harness` | `cmd/harness` | One-shot turn, HTTP server (`harness serve`), standalone router (`harness route`) |
-| `vox` | `cmd/vox` | Explainer CLI (`ask`, `decide`, `say`, `tools`, `doctor`) backed by `internal/router` |
+| `vox` | `cmd/vox` | Explainer CLI backed by `internal/router` |
 | `dream-daemon` | `cmd/dream` | Background memory consolidation daemon |
 | `demo-cli` | `cmd/demo-cli` | Local demo/replay runner |
 
 ### Standalone Router CLI
 
 ```bash
-harness route -router-mode local|jev|http|hermes [-router-tools tools.json] "<question>"
+harness route -router-mode local "status check"
 ```
 
-Runs the router unit **without constructing a backend or main inference model adapter**, outputting the JSON `RouteDecision`.
+Runs the router unit **without constructing a backend or main inference model adapter**, outputting the JSON `RouteDecision`. The subcommand uses `local` when the mode is unset or `off`; it also accepts `jev`, `http`, and `hermes`. Use `-router-tools tools.json` to supply a tool catalog.
 
 ### HTTP Endpoints (`harness serve`)
 
 | Endpoint | Method | Description |
 |---|---|---|
 | `/v1/route` | `POST` | Standalone router endpoint; invokes only `internal/router` (never `internal/model`). Returns `503` if router is disabled. |
-| `/v1/turn` | `POST` | Stateful branch turn; runs optional router pre-check, then context assembly + inference. |
+| `/v1/turn` | `POST` | Stateful branch turn; runs an optional router pre-check that can short-circuit before context assembly and inference. |
 | `/v1/agent-call` | `POST` | Typed consult ingress with deterministic identity and durable consult events. |
-| `/v1/replay` | `POST` | Deterministic branch state replay from local event spine. |
-| `/healthz` | `GET` | Health status including `router` status (`enabled`, `tool_caller`, `decision_model`, `tool_count`, policy thresholds). |
+| `/v1/branch/fork` | `POST` | Forks a child branch by reference from a parent branch in the same session. |
+| `/v1/session/{id}/replay` | `GET` | Reconstructs the session's branch state and returns durable consult records from the local event spine. |
+| `/v1/dream` | `POST` | Runs memory consolidation when the dream daemon is enabled (`-dream-enabled`) and its thresholds are met. Send `{"trigger": true}` to bypass the thresholds. |
+| `/healthz` | `GET` | Backend health and `router` status: model names when configured, tool counts, and policy. |
 | `/metrics` | `GET` | Latency and counter metrics. |
 
 ### Router Configuration Flags & Environment Variables
@@ -247,9 +249,9 @@ Runs the router unit **without constructing a backend or main inference model ad
 | `-hermes-max-requests` | `HARNESS_HERMES_MAX_REQUESTS` | `4` | Total Hermes provider attempts per turn including fallback |
 | `-router-preferences` | — | disabled | Repeatable path to tagged Markdown guidance for Hermes reasoning |
 | `-router-tools` | `HARNESS_ROUTER_TOOLS` | `""` | Path to JSON tool catalog |
-| `-router-decision-endpoint` | `HARNESS_ROUTER_DECISION_ENDPOINT` | `""` | HTTP endpoint for `DecisionModel` (`http` mode) |
-| `-router-caller-endpoint` | `HARNESS_ROUTER_CALLER_ENDPOINT` | `""` | HTTP endpoint for `ToolCaller` (including Hermes binding) |
-| `-router-jev-bin` | `HARNESS_ROUTER_JEV_BIN` | `jev-decide` | Binary path for `JevDecisionModel` |
+| `-router-decision-endpoint` | `HARNESS_ROUTER_DECISION_ENDPOINT` | `""` | Required HTTP endpoint for `DecisionModel` in `http` mode |
+| `-router-caller-endpoint` | `HARNESS_ROUTER_CALLER_ENDPOINT` | `""` | Optional HTTP endpoint for `ToolCaller` in any enabled router mode |
+| `-router-jev-bin` | `HARNESS_ROUTER_JEV_BIN` | `""` | Binary path for `JevDecisionModel`; when unset, looks for `jev-decide` on `PATH` |
 | `-router-jev-provider` | `HARNESS_ROUTER_JEV_PROVIDER` | `""` | Provider flag passed to `jev-decide` |
 | `-router-needle-engine` | `HARNESS_ROUTER_NEEDLE_ENGINE` | `""` | Local `needle3` engine binary |
 | `-router-needle-weights` | `HARNESS_ROUTER_NEEDLE_WEIGHTS` | `""` | Local `needle3` weights path |
@@ -257,6 +259,9 @@ Runs the router unit **without constructing a backend or main inference model ad
 | `-router-min-prob` | `HARNESS_ROUTER_MIN_PROB` | `0.8` | Minimum decision probability threshold |
 | `-router-min-margin` | `HARNESS_ROUTER_MIN_MARGIN` | `0.15` | Minimum top-2 probability margin threshold |
 | `-router-allow-write` | `HARNESS_ROUTER_ALLOW_WRITE` | `false` | Permit non-read-only tools without `confirm` |
+| `-router-auth-header` | `HARNESS_ROUTER_AUTH_HEADER` | `Authorization` | HTTP auth header name for router endpoints |
+| `-router-auth-key` | `HARNESS_ROUTER_AUTH_KEY` | `""` | HTTP auth header value; mutually exclusive with a bearer token |
+| `-router-bearer-token` | `HARNESS_ROUTER_BEARER_TOKEN` | `""` | HTTP auth value sent as `Bearer <token>` |
 
 ---
 
