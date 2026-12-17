@@ -127,6 +127,16 @@ across attempts. It also records `response.received` and `router.decision` with
 the action. The latter includes the step, recall query and `return_summary` flag.
 The API reports the last winning envelope size.
 
+#### Go Task binding
+
+With `-router-taskfile`, startup reads `task --taskfile <path> --list --json`.
+Only named `cactus:<name>` tasks with descriptions are eligible. Their
+JSON `summary` supplies `parameters` and `read_only` (default false). Task names
+and descriptions come from the listing. Execution invokes
+`task --silent --taskfile <path> cactus:<name>` with the normal JSON request on
+stdin. The supplied tasks bind arguments as data and limit summaries to 1,024
+bytes with an explicit omission marker. Taskfiles are trusted local configuration.
+
 #### Spine Durability and Egress Isolation
 
 - When the router runs inside a runtime turn, the kernel appends a durable `router.decision` event (`eventlog.KindRouterDecision`) to the local event spine.
@@ -183,6 +193,7 @@ Runs the router unit **without constructing a backend or main inference model ad
 | Flag | Env Var | Default | Description |
 |---|---|---|---|
 | `-router-mode` | `HARNESS_ROUTER_MODE` | `off` | `off` \| `local` \| `jev` \| `http` \| `hermes` |
+| `-router-taskfile` | `HARNESS_ROUTER_TASKFILE` | `""` | Discover and run local `cactus:` tasks in Hermes mode. Mutually exclusive with `-router-tools` and `-router-commands`. |
 | `-router-commands` | `HARNESS_ROUTER_COMMANDS` | `""` | Hermes execution map from tool names to local paths and fixed arguments |
 | `-hermes-allow-paid` | `HARNESS_HERMES_ALLOW_PAID` | `false` | Enable Sail and HiAPI fallback with configured credentials |
 | `-router-tools` | `HARNESS_ROUTER_TOOLS` | `""` | Path to JSON tool catalog |

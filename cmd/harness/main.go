@@ -64,6 +64,7 @@ const (
 
 	// v0.4.0 router unit env vars (independent of inference)
 	envRouterMode             = "HARNESS_ROUTER_MODE"
+	envRouterTaskfile         = "HARNESS_ROUTER_TASKFILE"
 	envRouterCommands         = "HARNESS_ROUTER_COMMANDS"
 	envHermesPaid             = "HARNESS_HERMES_ALLOW_PAID"
 	envRouterTools            = "HARNESS_ROUTER_TOOLS"
@@ -124,6 +125,7 @@ type launcherConfig struct {
 	needleBridge   string
 
 	// Router settings. Execution bindings are local and separate from model schemas.
+	routerTaskfile         string
 	routerCommands         string
 	hermesPaid             bool
 	routerMode             string
@@ -467,6 +469,7 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 
 	routerMode := routerModeDefault
 	routerTools := routerToolsDefault
+	routerTaskfile := strings.TrimSpace(getenv(envRouterTaskfile))
 	routerCommands := strings.TrimSpace(getenv(envRouterCommands))
 	hermesPaid := parseBoolOrDefault(getenv(envHermesPaid), false)
 	routerDecisionEndpoint := routerDecisionEndpointDefault
@@ -515,6 +518,7 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 	fs.StringVar(&needleBridge, "needle-bridge", needleBridgeDefault, "path to scripts/needle_bridge.py")
 
 	// v0.4.0 inference-independent router unit
+	fs.StringVar(&routerTaskfile, "router-taskfile", routerTaskfile, "Go Task file exporting cactus: tools")
 	fs.StringVar(&routerCommands, "router-commands", routerCommands, "local JSON tool command map for Hermes turns")
 	fs.BoolVar(&hermesPaid, "hermes-allow-paid", hermesPaid, "enable metered Sail and HiAPI fallback")
 	fs.StringVar(&routerMode, "router-mode", routerModeDefault, "router unit mode: off|local|jev|http|hermes")
@@ -555,6 +559,9 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 	}
 	if routerMode != "off" && routerMode != "local" && routerMode != "jev" && routerMode != "http" && routerMode != "hermes" {
 		return parsedFlags{}, fmt.Errorf("%w: %q", errUnsupportedRouterMode, routerMode)
+	}
+	if routerTaskfile != "" && (routerMode != "hermes" || routerCommands != "" || routerTools != "") {
+		return parsedFlags{}, errors.New("router-taskfile requires router-mode=hermes and replaces router-tools and router-commands")
 	}
 	if routerMode == "http" && strings.TrimSpace(routerDecisionEndpoint) == "" {
 		return parsedFlags{}, errors.New("router decision endpoint is required when router-mode=http")
@@ -641,6 +648,7 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 			needlePython:           needlePython,
 			needleBridge:           needleBridge,
 			routerMode:             routerMode,
+			routerTaskfile:         routerTaskfile,
 			routerCommands:         routerCommands,
 			hermesPaid:             hermesPaid,
 			routerTools:            strings.TrimSpace(routerTools),
@@ -865,11 +873,18 @@ func buildAuditConfig(cfg launcherConfig) audit.Config {
 // Commands are an explicit local opt-in. Catalog descriptions and model
 // replies cannot name executables or supply argv.
 func buildRunner(cfg launcherConfig, r *router.Router) (*tools.Runner, error) {
-	if cfg.routerCommands == "" {
+	if cfg.routerCommands == "" && cfg.routerTaskfile == "" {
 		return tools.NewRunner(nil), nil
 	}
 	if !r.Planning() || r.Status().ToolCaller == "" {
-		return nil, errors.New("router-commands requires Hermes and a configured tool caller")
+		return nil, errors.New("tool execution requires Hermes and a configured tool caller")
+	}
+	if cfg.routerTaskfile != "" {
+		commands := make(map[string]tools.CommandSpec)
+		for _, name := range r.ToolNames() {
+			commands[name] = tools.CommandSpec{Path: "task", Args: []string{"--silent", "--taskfile", cfg.routerTaskfile, taskPrefix + name}}
+		}
+		return tools.NewRunner(commands), nil
 	}
 	raw, err := os.ReadFile(cfg.routerCommands)
 	if err != nil {
@@ -892,12 +907,14 @@ func buildRouter(cfg launcherConfig) (*router.Router, error) {
 		return nil, nil
 	}
 	var catalog router.Catalog
-	if cfg.routerTools != "" {
-		var err error
+	var err error
+	if cfg.routerTaskfile != "" {
+		catalog, err = taskCatalog(cfg.routerTaskfile)
+	} else if cfg.routerTools != "" {
 		catalog, err = router.LoadCatalog(cfg.routerTools)
-		if err != nil {
-			return nil, err
-		}
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	var caller router.ToolCaller
@@ -1060,6 +1077,8 @@ One-shot flags:
         router mode: off|local|jev|http|hermes
   -hermes-allow-paid
         enable metered Sail and HiAPI fallback
+  -router-taskfile string
+        Go Task file exporting cactus: tools (Hermes)
   -router-tools string
         tool catalog JSON path for the router unit
 
@@ -1124,6 +1143,8 @@ Flags:
         router unit: off|local|jev|http|hermes
   -hermes-allow-paid
         enable metered Sail and HiAPI fallback
+  -router-taskfile string
+        Go Task file exporting cactus: tools (Hermes)
   -router-tools string
         tool catalog JSON path for router unit
   -router-decision-endpoint string
@@ -1157,6 +1178,8 @@ Flags:
         decision backend: local|jev|http|hermes (default local)
   -hermes-allow-paid
         enable metered Sail and HiAPI fallback
+  -router-taskfile string
+        Go Task file exporting cactus: tools (Hermes)
   -router-tools string
         tool catalog JSON path
   -router-decision-endpoint string

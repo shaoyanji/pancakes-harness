@@ -29,6 +29,9 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Install Go Task for Cactus command tests
+        run: go install github.com/go-task/task/v3/cmd/task@v3.39.2
+
       - name: Vet
         run: go vet ./...
 

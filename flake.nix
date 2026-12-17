@@ -124,7 +124,7 @@
             vendorHash = null;
             subPackages = ["cmd/harness"];
 
-            nativeCheckInputs = [pkgs.python3];
+            nativeCheckInputs = [pkgs.python3 pkgs.go-task pkgs.gnugrep pkgs.coreutils];
             doCheck = true;
             checkPhase = ''
               runHook preCheck

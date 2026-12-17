@@ -102,3 +102,31 @@ tasks:
     desc: Remove local build and release artifacts
     cmds:
       - rm -rf {{.BIN_DIR}} {{.DIST_DIR}}
+
+  # The JSON summary is the tool contract. Only cactus: tasks are exported.
+  cactus:grep:
+    desc: Find literal text in a workspace file with line numbers
+    summary: >-
+      {"read_only":true,"parameters":{"type":"object","properties":{"path":{"type":"string"},"pattern":{"type":"string"}},"required":["path","pattern"],"additionalProperties":false}}
+    cmds:
+      - python3 -I scripts/cactus_tool.py grep -n -F -e '{pattern}'
+
+  cactus:head:
+    desc: Read the first lines of a workspace file
+    summary: &lines >-
+      {"read_only":true,"parameters":{"type":"object","properties":{"path":{"type":"string"},"lines":{"type":"integer","minimum":1,"maximum":50,"default":10}},"required":["path"],"additionalProperties":false}}
+    cmds:
+      - python3 -I scripts/cactus_tool.py head -n '{lines}'
+
+  cactus:tail:
+    desc: Read the last lines of a workspace file
+    summary: *lines
+    cmds:
+      - python3 -I scripts/cactus_tool.py tail -n '{lines}'
+
+  cactus:wc:
+    desc: Count newline characters in a workspace file
+    summary: >-
+      {"read_only":true,"parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}
+    cmds:
+      - python3 -I scripts/cactus_tool.py wc -l

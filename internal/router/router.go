@@ -47,6 +47,15 @@ func New(cfg Config) *Router {
 	}
 }
 
+// ToolNames returns the catalog names in declaration order.
+func (r *Router) ToolNames() []string {
+	names := make([]string, 0, len(r.catalog.Tools))
+	for _, spec := range r.catalog.Tools {
+		names = append(names, spec.Name)
+	}
+	return names
+}
+
 // HasTool checks local execution bindings against the loaded catalog.
 func (r *Router) HasTool(name string) bool {
 	_, ok := r.catalog.ByName(name)

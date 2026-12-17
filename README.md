@@ -109,7 +109,39 @@ Each query returns up to three complete facts in 1,024 JSON bytes. The harness
 removes the index at the end of the turn. See [the planner contract](SPEC.md#hermes-planner)
 for selection limits and packet receipts.
 
-#### Optional tool execution
+#### Go Task tools for Cactus
+
+Run from the repository root with Go Task, Python 3, grep and coreutils on
+`PATH`. The Nix development shell provides these dependencies.
+
+```bash
+go run ./cmd/harness serve -router-mode hermes -router-taskfile Taskfile.yml \
+  -router-needle-engine needle3 -router-needle-weights /path/to/weights
+```
+
+The harness discovers the `cactus:` tasks once at startup. Each task's `desc`
+describes the operation and its JSON `summary` defines the parameter schema
+and read-only flag. Cactus receives one schema per call. Task runs the fixed
+command with the harness request on stdin. To exercise a task directly or
+run the tests without model credentials, use
+
+```bash
+printf '%s' '{"tool":"grep","call_id":"check","args":{"path":"go.mod","pattern":"module"}}' | task --silent cactus:grep
+nix develop -c go test ./cmd/harness -run Task -count=1 -v
+```
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `grep` | `path`, `pattern` | Literal matches with line numbers, or `No matches.` |
+| `head`, `tail` | `path`, optional integer `lines` (1–50, default 10) | First or last lines |
+| `wc` | `path` | Newline count |
+
+The supplied tasks read regular, non-hidden files relative to the Taskfile
+directory. The adapter marks outputs over 1,024 bytes with `[more output omitted]`.
+Add another `cactus:<name>` task with its schema and a JSON adapter to extend
+the catalog, then restart the server.
+
+#### Separate catalog and command map
 
 Give Cactus Needle 3 a tool catalog and bind executable adapters separately.
 For example, a catalog in `tools.json` could contain
