@@ -31,6 +31,7 @@ type tmuxWorkspace struct {
 
 func newTmuxWorkspace(t *testing.T) tmuxWorkspace {
 	t.Helper()
+	t.Setenv("PANCAKES_TMUX_NOTIFY", "")
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("run in nix develop for tmux")
 	}
@@ -92,6 +93,10 @@ func TestTmuxLifecycle(t *testing.T) {
 	}
 	if got := w.run(t, "new_session", map[string]any{"name": "one", "job": "test"}); got != "$0 @0 %0" {
 		t.Fatal(got)
+	}
+	hooks, err := exec.Command("tmux", "-L", w.socket, "show-hooks", "-g", "pane-died").Output()
+	if err != nil || strings.Contains(string(hooks), "notify-send") {
+		t.Fatalf("expected notifications off by default: %s %v", hooks, err)
 	}
 	capture := map[string]any{"pane": "%0", "wait_seconds": 3, "lines": 1}
 	if got := w.run(t, "capture", capture); strings.TrimRight(got, " ") != "%0 exited=0\nfixture ready" {
@@ -211,6 +216,57 @@ func TestTmuxIsolationAndValidation(t *testing.T) {
 	a.run(t, "close", map[string]any{"target": "$0"})
 	if got := b.run(t, "list", map[string]any{}); !strings.Contains(got, "same/demo") {
 		t.Fatalf("second workspace affected: %s", got)
+	}
+}
+
+func TestTmuxNotifications(t *testing.T) {
+	w := newTmuxWorkspace(t)
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a desktop with no notification daemon. Record the arguments
+	// and fail so we can also check that the pane's result survives.
+	logPath := filepath.Join(w.dir, "notifications")
+	script := "#!" + sh + `
+printf '%s|%s|%s|%s|%s|%s|%s\n' "$@" >> "$NOTIFICATION_LOG"
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(w.dir, "notify-send"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", w.dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("NOTIFICATION_LOG", logPath)
+	t.Setenv("PANCAKES_TMUX_NOTIFY", "1")
+	w.run(t, "new_session", map[string]any{"name": "jobs", "job": "test"})
+	assertLog := func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			got, err := os.ReadFile(logPath)
+			if string(got) == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("notification log %q (%v), want %q", got, err, want)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	const success = "-a|pancakes-harness|-u|normal|--|Pancakes job finished|test in jobs (%0) · exit 0\n"
+	assertLog(success)
+	w.run(t, "rerun", map[string]any{"pane": "%0"})
+	assertLog(success + success)
+	w.run(t, "split", map[string]any{"pane": "%0", "job": "vet", "direction": "down"})
+	out := w.run(t, "capture", map[string]any{"pane": "%1", "wait_seconds": 3})
+	status, _, _ := strings.Cut(out, "\n")
+	code, ok := strings.CutPrefix(status, "%1 exited=")
+	if !ok || code == "0" || code == "" {
+		t.Fatalf("unexpected failed job status: %q", out)
+	}
+	assertLog(success + success + "-a|pancakes-harness|-u|critical|--|Pancakes job failed|vet in jobs (%1) · exit " + code + "\n")
+	if got := w.run(t, "capture", map[string]any{"pane": "%0"}); !strings.Contains(got, "fixture ready") {
+		t.Fatalf("missing output after notifier failure: %q", got)
 	}
 }
 

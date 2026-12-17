@@ -201,6 +201,16 @@ detach. The interactive `demo` job connects to a running local harness on
 port 8080. The other jobs are the repository's `test`, `vet`, `check` and
 `build` tasks.
 
+For Linux desktop notifications, run `export PANCAKES_TMUX_NOTIFY=1` in
+your desktop session before starting the harness and the first workspace
+job. The tmux server reads this setting at startup. If it is already
+running, close its sessions when finished and start a new job to apply it.
+The Linux Nix shell supplies libnotify's `notify-send` and GNU `timeout`.
+Each job exit, including a rerun, sends the job name, session, pane ID and
+exit status. Success uses normal urgency and failure uses critical urgency.
+The hook runs in the background with a three-second timeout. Pane output
+stays in tmux until requested through capture.
+
 | Tool | Arguments |
 |---|---|
 | `tmux_list` | Optional `offset` from the previous page. Each row includes session, window and pane IDs, names, size, focus and status. |

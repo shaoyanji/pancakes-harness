@@ -186,7 +186,7 @@
             go-task
             tmux
             nixfmt-rfc-style
-          ];
+          ] ++ lib.optionals pkgs.stdenv.isLinux [pkgs.libnotify pkgs.coreutils];
 
           shellHook = ''
             export GOROOT=
