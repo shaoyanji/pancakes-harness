@@ -172,7 +172,9 @@ and split return the three IDs in order. Jobs come from a fixed list of
 Go Task entries. The launcher returns immediately. Capture can wait up to
 five seconds locally and reports the pane process status separately from
 tool success. Lists page by row offset and captures retain the most recent
-UTF-8 output within the 1,024-byte summary budget. A failed job can be
+UTF-8 output within the 1,024-byte summary budget. Captures preserve row
+spaces when they fit. On overflow the adapter marks any removal of trailing
+spaces before dropping and marking older output as needed. A failed job can be
 inspected and rerun until the pane is closed.
 
 #### Spine Durability and Egress Isolation

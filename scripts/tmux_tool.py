@@ -99,10 +99,19 @@ def capture(args):
     # removing it, the blank rows before it can push short jobs out of the tail.
     if not state.endswith(" running"):
         output = re.sub(r"\nPane is dead \((?:status|signal) .*\) *$", "", output).rstrip("\n")
-    tail = "\n".join(output.split("\n")[-lines:]).encode()
+    rows = output.split("\n")[-lines:]
+    tail = "\n".join(rows).encode()
     prefix = state + "\n"
     omitted = len(prefix.encode()) + len(tail) > MAX_BYTES
     if omitted:
+        # Older tmux versions pad short rows with indistinguishable spaces.
+        # Preserve exact rows when they fit, then prefer content over padding.
+        compact = "\n".join(row.rstrip(" ") for row in rows).encode()
+        marker = "[trailing spaces omitted]\n"
+        if len(compact) + len(marker) < len(tail):
+            prefix += marker
+            tail = compact
+    if len(prefix.encode()) + len(tail) > MAX_BYTES:
         prefix += "[earlier output omitted]\n"
         tail = tail[-(MAX_BYTES - len(prefix.encode())):]
     return prefix + tail.decode("utf-8", errors="ignore"), {"omitted": omitted}

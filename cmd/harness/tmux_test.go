@@ -145,6 +145,34 @@ func TestTmuxCaptureWhitespace(t *testing.T) {
 	}
 }
 
+func TestTmuxCapturePaddedRows(t *testing.T) {
+	w := newTmuxWorkspace(t)
+	var lines []string
+	for i := 1; i <= 100; i++ {
+		lines = append(lines, fmt.Sprintf("row-%03d", i))
+	}
+	// Older tmux versions pad these rows to 20 cells. Explicitly padded
+	// input exercises the same overflow path on newer versions.
+	for _, padding := range []string{"", strings.Repeat(" ", 13)} {
+		content := strings.Join(lines, padding+"\n") + padding
+		if err := os.WriteFile(filepath.Join(w.dir, "answer"), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if padding == "" {
+			w.run(t, "new_session", map[string]any{"name": "rows", "job": "test"})
+		} else {
+			w.run(t, "rerun", map[string]any{"pane": "%0"})
+		}
+		got := w.run(t, "capture", map[string]any{"pane": "%0", "wait_seconds": 3, "lines": 100})
+		if !strings.HasSuffix(got, strings.Join(lines, "\n")) || strings.Contains(got, "[earlier output omitted]") {
+			t.Fatalf("expected all 100 lines, got %q", got)
+		}
+		if padding != "" && !strings.Contains(got, "[trailing spaces omitted]") {
+			t.Fatal("missing whitespace omission marker")
+		}
+	}
+}
+
 func TestTmuxInteractivePanes(t *testing.T) {
 	w := newTmuxWorkspace(t)
 	w.run(t, "new_session", map[string]any{"name": "session", "job": "demo"})
