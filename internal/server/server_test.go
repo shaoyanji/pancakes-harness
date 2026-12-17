@@ -77,6 +77,27 @@ func TestPostTurnMalformedInputReturnsCleanJSON(t *testing.T) {
 	}
 }
 
+func TestPostDreamWithoutTriggerWhenDaemonDisabled(t *testing.T) {
+	t.Parallel()
+
+	srv := newTestServer(t, backend.NewMemoryBackend())
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/dream", strings.NewReader(`{}`))
+	srv.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status: got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var out dreamResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	want := dreamResponse{Reason: "dream daemon not configured"}
+	if out != want {
+		t.Fatalf("response: got %#v, want %#v", out, want)
+	}
+}
+
 func TestPostBranchForkWorksAndDoesNotCopyTranscript(t *testing.T) {
 	t.Parallel()
 
