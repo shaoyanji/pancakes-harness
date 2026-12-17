@@ -20,6 +20,7 @@ import (
 	"pancakes-harness/internal/backend/xs"
 	"pancakes-harness/internal/dream"
 	"pancakes-harness/internal/eventlog"
+	"pancakes-harness/internal/hermes"
 	"pancakes-harness/internal/memory"
 	"pancakes-harness/internal/metrics"
 	"pancakes-harness/internal/model"
@@ -63,6 +64,8 @@ const (
 
 	// v0.4.0 router unit env vars (independent of inference)
 	envRouterMode             = "HARNESS_ROUTER_MODE"
+	envRouterCommands         = "HARNESS_ROUTER_COMMANDS"
+	envHermesPaid             = "HARNESS_HERMES_ALLOW_PAID"
 	envRouterTools            = "HARNESS_ROUTER_TOOLS"
 	envRouterDecisionEndpoint = "HARNESS_ROUTER_DECISION_ENDPOINT"
 	envRouterCallerEndpoint   = "HARNESS_ROUTER_CALLER_ENDPOINT"
@@ -120,7 +123,9 @@ type launcherConfig struct {
 	needlePython   string
 	needleBridge   string
 
-	// v0.4.0 inference-independent router unit: "off" (default) | "local" | "jev" | "http"
+	// Router settings. Execution bindings are local and separate from model schemas.
+	routerCommands         string
+	hermesPaid             bool
 	routerMode             string
 	routerTools            string
 	routerDecisionEndpoint string
@@ -202,12 +207,18 @@ func runOneShot(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv
 		return 2
 	}
 
+	runner, err := buildRunner(cfg, routerUnit)
+	if err != nil {
+		fmt.Fprintf(stderr, "tool commands: %v\n", err)
+		return 2
+	}
+
 	s, err := runtime.StartSession(runtime.Config{
 		SessionID:       cfg.sessionID,
 		DefaultBranchID: cfg.branchID,
 		Backend:         b,
 		ModelAdapter:    adapter,
-		ToolRunner:      tools.NewRunner(nil),
+		ToolRunner:      runner,
 		ModelHeaders:    buildModelHeaders(cfg),
 		Router:          routerUnit,
 	})
@@ -281,12 +292,18 @@ func runServe(args []string, stdout, stderr io.Writer, getenv func(string) strin
 		return 2
 	}
 
+	runner, err := buildRunner(cfg.launcher, routerUnit)
+	if err != nil {
+		fmt.Fprintf(stderr, "tool commands: %v\n", err)
+		return 2
+	}
+
 	metricsReg := metrics.NewRegistry()
 
 	api, err := server.New(server.Config{
 		Backend:       b,
 		ModelAdapter:  adapter,
-		ToolRunner:    tools.NewRunner(nil),
+		ToolRunner:    runner,
 		ModelHeaders:  buildModelHeaders(cfg.launcher),
 		Timeout:       cfg.launcher.modelTimeout,
 		Metrics:       metricsReg,
@@ -450,6 +467,8 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 
 	routerMode := routerModeDefault
 	routerTools := routerToolsDefault
+	routerCommands := strings.TrimSpace(getenv(envRouterCommands))
+	hermesPaid := parseBoolOrDefault(getenv(envHermesPaid), false)
 	routerDecisionEndpoint := routerDecisionEndpointDefault
 	routerCallerEndpoint := routerCallerEndpointDefault
 	routerJevBin := routerJevBinDefault
@@ -496,7 +515,9 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 	fs.StringVar(&needleBridge, "needle-bridge", needleBridgeDefault, "path to scripts/needle_bridge.py")
 
 	// v0.4.0 inference-independent router unit
-	fs.StringVar(&routerMode, "router-mode", routerModeDefault, "router unit mode: off|local|jev|http")
+	fs.StringVar(&routerCommands, "router-commands", routerCommands, "local JSON tool command map for Hermes turns")
+	fs.BoolVar(&hermesPaid, "hermes-allow-paid", hermesPaid, "enable metered Sail and HiAPI fallback")
+	fs.StringVar(&routerMode, "router-mode", routerModeDefault, "router unit mode: off|local|jev|http|hermes")
 	fs.StringVar(&routerTools, "router-tools", routerToolsDefault, "tool catalog JSON path for router unit")
 	fs.StringVar(&routerDecisionEndpoint, "router-decision-endpoint", routerDecisionEndpointDefault, "HTTP decision model endpoint")
 	fs.StringVar(&routerCallerEndpoint, "router-caller-endpoint", routerCallerEndpointDefault, "HTTP tool-call model endpoint")
@@ -532,11 +553,23 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 	if routerMode == "" {
 		routerMode = "off"
 	}
-	if routerMode != "off" && routerMode != "local" && routerMode != "jev" && routerMode != "http" {
+	if routerMode != "off" && routerMode != "local" && routerMode != "jev" && routerMode != "http" && routerMode != "hermes" {
 		return parsedFlags{}, fmt.Errorf("%w: %q", errUnsupportedRouterMode, routerMode)
 	}
 	if routerMode == "http" && strings.TrimSpace(routerDecisionEndpoint) == "" {
 		return parsedFlags{}, errors.New("router decision endpoint is required when router-mode=http")
+	}
+	if routerMode == "hermes" && strings.TrimSpace(getenv(envModelTimeout)) == "" {
+		// Leave enough time for several sequential decisions and failover.
+		explicit := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "model-timeout" {
+				explicit = true
+			}
+		})
+		if !explicit {
+			modelTimeout = 90 * time.Second
+		}
 	}
 	routerAuthHeader = strings.TrimSpace(routerAuthHeader)
 	routerAuthKey = strings.TrimSpace(routerAuthKey)
@@ -608,6 +641,8 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 			needlePython:           needlePython,
 			needleBridge:           needleBridge,
 			routerMode:             routerMode,
+			routerCommands:         routerCommands,
+			hermesPaid:             hermesPaid,
 			routerTools:            strings.TrimSpace(routerTools),
 			routerDecisionEndpoint: strings.TrimSpace(routerDecisionEndpoint),
 			routerCallerEndpoint:   strings.TrimSpace(routerCallerEndpoint),
@@ -827,6 +862,31 @@ func buildAuditConfig(cfg launcherConfig) audit.Config {
 	}
 }
 
+// Commands are an explicit local opt-in. Catalog descriptions and model
+// replies cannot name executables or supply argv.
+func buildRunner(cfg launcherConfig, r *router.Router) (*tools.Runner, error) {
+	if cfg.routerCommands == "" {
+		return tools.NewRunner(nil), nil
+	}
+	if !r.Planning() || r.Status().ToolCaller == "" {
+		return nil, errors.New("router-commands requires Hermes and a configured tool caller")
+	}
+	raw, err := os.ReadFile(cfg.routerCommands)
+	if err != nil {
+		return nil, err
+	}
+	var commands map[string]tools.CommandSpec
+	if err := json.Unmarshal(raw, &commands); err != nil {
+		return nil, err
+	}
+	for name, command := range commands {
+		if !r.HasTool(name) || strings.TrimSpace(command.Path) == "" {
+			return nil, fmt.Errorf("unknown tool or empty path for %q", name)
+		}
+	}
+	return tools.NewRunner(commands), nil
+}
+
 func buildRouter(cfg launcherConfig) (*router.Router, error) {
 	if cfg.routerMode == "" || cfg.routerMode == "off" {
 		return nil, nil
@@ -858,8 +918,11 @@ func buildRouter(cfg launcherConfig) (*router.Router, error) {
 		}
 	}
 
+	var planner *hermes.Client
 	var decision router.DecisionModel
 	switch cfg.routerMode {
+	case "hermes":
+		planner = hermes.New(cfg.hermesPaid)
 	case "local":
 		decision = router.RuleDecisionModel{}
 	case "jev":
@@ -886,6 +949,7 @@ func buildRouter(cfg launcherConfig) (*router.Router, error) {
 		Catalog:       catalog,
 		ToolCaller:    caller,
 		DecisionModel: decision,
+		Planner:       planner,
 		Policy: router.Policy{
 			MinProbability: cfg.routerMinProb,
 			MinMargin:      cfg.routerMinMargin,
@@ -990,8 +1054,12 @@ One-shot flags:
         session id
   -branch-id string
         branch id
+  -router-commands string
+        local JSON tool command map for Hermes turns
   -router-mode string
-        inference-independent router mode: off|local|jev|http
+        router mode: off|local|jev|http|hermes
+  -hermes-allow-paid
+        enable metered Sail and HiAPI fallback
   -router-tools string
         tool catalog JSON path for the router unit
 
@@ -1050,8 +1118,12 @@ Flags:
         python interpreter for the needle bridge
   -needle-bridge string
         path to scripts/needle_bridge.py
+  -router-commands string
+        local JSON tool command map for Hermes turns
   -router-mode string
-        inference-independent router unit: off|local|jev|http
+        router unit: off|local|jev|http|hermes
+  -hermes-allow-paid
+        enable metered Sail and HiAPI fallback
   -router-tools string
         tool catalog JSON path for router unit
   -router-decision-endpoint string
@@ -1082,7 +1154,9 @@ and prints the RouteDecision JSON without invoking any inference adapter.
 
 Flags:
   -router-mode string
-        decision backend: local|jev|http (default local)
+        decision backend: local|jev|http|hermes (default local)
+  -hermes-allow-paid
+        enable metered Sail and HiAPI fallback
   -router-tools string
         tool catalog JSON path
   -router-decision-endpoint string

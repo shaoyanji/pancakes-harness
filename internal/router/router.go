@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"pancakes-harness/internal/hermes"
 	"pancakes-harness/internal/tooling"
 )
 
@@ -15,6 +16,7 @@ type Config struct {
 	Catalog       Catalog
 	ToolCaller    ToolCaller
 	DecisionModel DecisionModel
+	Planner       *hermes.Client
 	Policy        Policy
 	// ToolGate optionally adds deterministic filesystem/registry grounding
 	// checks on top of catalog validation.
@@ -28,6 +30,7 @@ type Router struct {
 	catalog       Catalog
 	toolCaller    ToolCaller
 	decisionModel DecisionModel
+	planner       *hermes.Client
 	policy        Policy
 	toolGate      *tooling.Gate
 }
@@ -38,9 +41,16 @@ func New(cfg Config) *Router {
 		catalog:       cfg.Catalog,
 		toolCaller:    cfg.ToolCaller,
 		decisionModel: cfg.DecisionModel,
+		planner:       cfg.Planner,
 		policy:        cfg.Policy.normalized(),
 		toolGate:      cfg.ToolGate,
 	}
+}
+
+// HasTool checks local execution bindings against the loaded catalog.
+func (r *Router) HasTool(name string) bool {
+	_, ok := r.catalog.ByName(name)
+	return ok
 }
 
 // Status returns a diagnostic snapshot of the router's configuration.
@@ -48,10 +58,14 @@ func (r *Router) Status() Status {
 	if r == nil {
 		return Status{Enabled: false}
 	}
+	name := decisionName(r.decisionModel)
+	if r.Planning() {
+		name = "hermes"
+	}
 	return Status{
 		Enabled:       true,
 		ToolCaller:    callerName(r.toolCaller),
-		DecisionModel: decisionName(r.decisionModel),
+		DecisionModel: name,
 		ToolCount:     len(r.catalog.Tools),
 		WritableTools: r.catalog.WritableCount(),
 		Policy:        r.policy,
@@ -60,8 +74,12 @@ func (r *Router) Status() Status {
 
 // Route evaluates one request through the tool-call model (when enabled and
 // configured) and the decision model, returning a deterministic RouteDecision
-// without invoking any chat/generation inference model.
+// without executing a tool or invoking the main inference adapter.
 func (r *Router) Route(ctx context.Context, input RouteInput) (RouteDecision, error) {
+	if r.Planning() {
+		step, err := r.Next(ctx, PlanInput{RouteInput: input, RouteOnly: true})
+		return step.Decision, err
+	}
 	started := time.Now()
 	question := strings.TrimSpace(input.Question)
 	if question == "" {
@@ -116,33 +134,10 @@ func (r *Router) Route(ctx context.Context, input RouteInput) (RouteDecision, er
 				return finalize(out), err
 			}
 		} else if ok {
-			out.Checks = append(out.Checks, Check{Rule: "catalog_validation", OK: true, Detail: call.Tool})
-			if call.Calls > 1 {
-				out.Checks = append(out.Checks, Check{Rule: "single_call", OK: false, Detail: fmt.Sprintf("%d calls proposed", call.Calls)})
-				out.Action = ActionEscalate
-				out.Lane = LaneEscalate
-				out.Reason = fmt.Sprintf("request decomposed into %d calls; a tool caller is not a planner", call.Calls)
+			if r.admitCall(question, call, &out) {
+				proposed = &call
+			} else if out.Action == ActionEscalate {
 				return finalize(out), nil
-			}
-			out.Checks = append(out.Checks, Check{Rule: "single_call", OK: true})
-
-			if r.toolGate != nil {
-				argsAny := make(map[string]any, len(call.Args))
-				for k, v := range call.Args {
-					argsAny[k] = v
-				}
-				gateDecision := r.toolGate.Check(question, tooling.Call{Name: call.Tool, Args: argsAny})
-				if gateDecision.Verdict == tooling.Abstain {
-					out.Checks = append(out.Checks, Check{Rule: "tooling_gate", OK: false, Detail: gateDecision.Reason})
-					out.Reason = "tooling gate abstained: " + gateDecision.Reason
-				} else {
-					out.Checks = append(out.Checks, Check{Rule: "tooling_gate", OK: true})
-					c := call
-					proposed = &c
-				}
-			} else {
-				c := call
-				proposed = &c
 			}
 		} else {
 			out.Checks = append(out.Checks, Check{Rule: "tool_caller", OK: true, Detail: "no tool proposed"})
@@ -153,6 +148,34 @@ func (r *Router) Route(ctx context.Context, input RouteInput) (RouteDecision, er
 		return r.routeWithoutCall(ctx, question, input.State, out, finalize)
 	}
 	return r.routeWithCall(ctx, question, input.State, *proposed, allowWrite, out, finalize)
+}
+
+// admitCall checks a catalog-validated proposal before any confidence gates.
+func (r *Router) admitCall(question string, call ProposedCall, out *RouteDecision) bool {
+	out.Checks = append(out.Checks, Check{Rule: "catalog_validation", OK: true, Detail: call.Tool})
+	if call.Calls > 1 {
+		out.Checks = append(out.Checks, Check{Rule: "single_call", OK: false, Detail: fmt.Sprintf("%d calls proposed", call.Calls)})
+		out.Action = ActionEscalate
+		out.Lane = LaneEscalate
+		out.Reason = fmt.Sprintf("request decomposed into %d calls; a tool caller is not a planner", call.Calls)
+		return false
+	}
+	out.Checks = append(out.Checks, Check{Rule: "single_call", OK: true})
+	if r.toolGate == nil {
+		return true
+	}
+	args := make(map[string]any, len(call.Args))
+	for k, v := range call.Args {
+		args[k] = v
+	}
+	decision := r.toolGate.Check(question, tooling.Call{Name: call.Tool, Args: args})
+	if decision.Verdict == tooling.Abstain {
+		out.Checks = append(out.Checks, Check{Rule: "tooling_gate", OK: false, Detail: decision.Reason})
+		out.Reason = "tooling gate abstained: " + decision.Reason
+		return false
+	}
+	out.Checks = append(out.Checks, Check{Rule: "tooling_gate", OK: true})
+	return true
 }
 
 func (r *Router) routeWithCall(
@@ -172,10 +195,14 @@ func (r *Router) routeWithCall(
 	if err != nil {
 		return finalize(out), err
 	}
-	lane := resolveLane(verdict.Pick, choices)
-	out.Lane = lane
+	out.Lane = resolveLane(verdict.Pick, choices)
 	out.Verdict = verdict
+	r.applyCallGates(call, allowWrite, &out)
+	return finalize(out), nil
+}
 
+func (r *Router) applyCallGates(call ProposedCall, allowWrite bool, out *RouteDecision) {
+	verdict, lane := out.Verdict, out.Lane
 	if !r.confident(verdict) {
 		out.Checks = append(out.Checks, Check{
 			Rule:   "confidence_gate",
@@ -183,10 +210,9 @@ func (r *Router) routeWithCall(
 			Detail: fmt.Sprintf("status=%s p=%.2f m=%.2f", verdict.Status, verdict.Probability, verdict.Margin),
 		})
 		out.Action = ActionConfirm
-		c := call
-		out.ToolCall = &c
+		out.ToolCall = &call
 		out.Reason = fmt.Sprintf("lane %s at p=%.2f m=%.2f is below gate; decision is a proposal, not an authorization", lane, verdict.Probability, verdict.Margin)
-		return finalize(out), nil
+		return
 	}
 	out.Checks = append(out.Checks, Check{Rule: "confidence_gate", OK: true})
 
@@ -197,35 +223,28 @@ func (r *Router) routeWithCall(
 			out.Checks = append(out.Checks, Check{Rule: "catalog_lookup", OK: false, Detail: call.Tool})
 			out.Action = ActionDecline
 			out.Reason = fmt.Sprintf("%s: %s", ErrUnknownTool, call.Tool)
-			return finalize(out), nil
+			return
 		}
 		if !spec.ReadOnly && !allowWrite {
 			out.Checks = append(out.Checks, Check{Rule: "write_safety", OK: false, Detail: spec.Name + " is not read-only"})
 			out.Action = ActionConfirm
-			c := call
-			out.ToolCall = &c
+			out.ToolCall = &call
 			out.Reason = "tool is not read-only; explicit allow_write is required"
-			return finalize(out), nil
+			return
 		}
 		out.Checks = append(out.Checks, Check{Rule: "write_safety", OK: true})
-		c := call
-		out.ToolCall = &c
+		out.ToolCall = &call
 		out.Action = ActionExecuteTool
-		return finalize(out), nil
 	case LaneAnswerDirectly:
 		out.Action = ActionDirectInference
-		return finalize(out), nil
 	case LaneEscalate:
 		out.Action = ActionEscalate
 		out.Reason = "decision model requested escalation to a reasoning model"
-		return finalize(out), nil
 	default:
 		out.Checks = append(out.Checks, Check{Rule: "lane_known", OK: false, Detail: verdict.Pick})
 		out.Action = ActionConfirm
-		c := call
-		out.ToolCall = &c
+		out.ToolCall = &call
 		out.Reason = "decision model named an unsupported lane: " + verdict.Pick
-		return finalize(out), nil
 	}
 }
 

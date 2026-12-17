@@ -79,6 +79,67 @@ The reason taxonomy stays compact and deterministic. This is explainable egress 
 CGO_ENABLED=0 go run ./cmd/harness -model-mode mock "hello harness"
 ```
 
+### Hermes planner with local SQL recall
+
+Enable the planner for a server that keeps branch history across turns. Use the
+same session and branch on successive requests to `/v1/turn` or `/v1/agent-call`.
+
+```bash
+go run ./cmd/harness serve -router-mode hermes
+```
+
+Each step sends one stateless message. The planner can answer immediately,
+search the current branch by keyword, request one tool, or escalate. The next
+step gets the question, the latest observation and an optional 256-byte note.
+A sufficient tool summary can end a turn immediately. The default limit is
+four decisions, with the last reserved for an answer or escalation.
+
+The planner follows the [20 Hermes fallbacks](internal/hermes/providers.go)
+pinned from `shaoyanji/nixconfig` at `f97efe0`. Set `ORCAROUTER_API_KEY` or
+`OPENFERENCE_API_KEY` in the process environment to start with DeepSeek.
+The client skips missing keys and tries the next eligible provider on timeout,
+HTTP failure or invalid planner output. The APISFreeLLM fallback accepts
+requests without a key, so enabling Hermes can send data remotely even with
+an empty environment. Sail and HiAPI require `-hermes-allow-paid` and their
+respective keys. The default Hermes turn timeout is 90 seconds.
+
+SQL recall uses Python 3 with standard-library SQLite, included by Nix.
+The first lookup builds a private temporary index from eligible branch events.
+Each query returns up to three complete facts in 1,024 JSON bytes. The harness
+removes the index at the end of the turn. See [the planner contract](SPEC.md#hermes-planner)
+for selection limits and packet receipts.
+
+#### Optional tool execution
+
+Give Cactus Needle 3 a tool catalog and bind executable adapters separately.
+For example, a catalog in `tools.json` could contain
+
+```json
+[{"name":"host_name","description":"Current hostname","read_only":true,"parameters":{"type":"object","properties":{}}}]
+```
+
+Map each allowed tool to a local executable and fixed arguments in `commands.json`.
+
+```json
+{"host_name":{"path":"/opt/tools/host-name-adapter","args":[]}}
+```
+
+The adapter reads a [tool request](internal/tools/types.go) from stdin and writes
+a JSON response with the same `call_id`, `ok`, `result`, `summary` and `artifacts`.
+Use paths to your installed adapter, Needle executable and weights.
+
+```bash
+go run ./cmd/harness serve -router-mode hermes \
+  -router-tools tools.json -router-commands commands.json \
+  -router-needle-engine needle3 -router-needle-weights /path/to/weights
+```
+
+The planner sees available names and descriptions. Needle receives just the
+selected schema and subtask. An HTTP caller can fill the same role through
+`-router-caller-endpoint`. Agent calls require `allow_tools: true` for execution.
+Writable tools also require `-router-allow-write`. Use `harness route -router-mode hermes`
+with a question to inspect a single decision without executing it.
+
 ### 2) Ollama + memory backend (one-shot)
 
 Start Ollama and pull a model:

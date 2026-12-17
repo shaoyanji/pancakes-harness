@@ -57,7 +57,7 @@
             ldflags = [
               "-s"
               "-w"
-            ];
+            ] ++ lib.optional (binaryName == "harness") "-X pancakes-harness/internal/recall.Python=${pkgs.python3}/bin/python3";
 
             # buildGoModule names the binary after its subpackage directory;
             # install under the name the docs and `apps` promise.
@@ -124,6 +124,7 @@
             vendorHash = null;
             subPackages = ["cmd/harness"];
 
+            nativeCheckInputs = [pkgs.python3];
             doCheck = true;
             checkPhase = ''
               runHook preCheck
@@ -181,6 +182,7 @@
           packages = with pkgs; [
             go
             gopls
+            python3
             go-task
             nixfmt-rfc-style
           ];

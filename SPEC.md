@@ -92,6 +92,41 @@ The router unit is a first-class, standalone component that owns all **decision-
 | `escalate` | Multi-call or decision model chose escalate | Short-circuits before main inference; hands off for planning |
 | `decline` | Unknown tool, missing required arg, or gate rejection | Short-circuits before main inference; refuses invalid call |
 
+#### Hermes planner
+
+With `-router-mode hermes`, `Router.Next` uses the ordered Hermes provider snapshot
+to choose a single JSON action before tool binding. Every attempt measures its
+HTTP/1.1 request line, headers and encoded body against 14,336 bytes. The client
+skips oversized requests and rejects a step when no eligible request fits.
+Completions request at most 512 tokens. The per-attempt deadline is 12 seconds,
+with 60 seconds per decision and the enclosing turn deadline taking precedence.
+
+- `answer` finishes a turn directly. Standalone `route` and `/v1/route` offer
+  `direct_inference` instead and perform no lookups or execution.
+- `recall` accepts up to 128 bytes of keywords. SQLite ranks by matching terms,
+  rarity and recency within the session and branch before the current turn.
+  User and agent turns and checkpoint summaries qualify up to 512 encoded bytes
+  each. The index excludes blobs, tools, operational events, marked private
+  records and recognized credential patterns. At most three distinct facts fit
+  in the 1,024-byte JSON result. External context up to 1,024 bytes accompanies
+  the first decision. Longer context contributes eligible whole lines to the
+  temporary index.
+- `execute_tool` requires a configured caller and, for execution, a local command
+  binding. `Router.Bind` passes a single schema and a subtask up to 1,024 bytes to
+  the caller. The existing gates use the planner's self-reported probability and
+  margin. Ungrounded proposals produce `decline`. A tool summary of up to 1,024
+  bytes can be returned directly or become the next observation. Larger results
+  stay local and the planner receives a status message.
+- Repeated normalized queries or identical bound calls produce `escalate`.
+  Each step replaces the previous evidence and can retain a note up to 256 bytes.
+  The last of four default steps offers only `answer` and `escalate`.
+
+Each successful decision records `packet.sent` with input references, step,
+provider, model, attempts, winning `envelope_bytes` and `total_envelope_bytes`
+across attempts. It also records `response.received` and `router.decision` with
+the action. The latter includes the step, recall query and `return_summary` flag.
+The API reports the last winning envelope size.
+
 #### Spine Durability and Egress Isolation
 
 - When the router runs inside a runtime turn, the kernel appends a durable `router.decision` event (`eventlog.KindRouterDecision`) to the local event spine.
@@ -127,7 +162,7 @@ The router unit is a first-class, standalone component that owns all **decision-
 ### Standalone Router CLI
 
 ```bash
-harness route -router-mode local|jev|http [-router-tools tools.json] "<question>"
+harness route -router-mode local|jev|http|hermes [-router-tools tools.json] "<question>"
 ```
 
 Runs the router unit **without constructing a backend or main inference model adapter**, outputting the JSON `RouteDecision`.
@@ -147,10 +182,12 @@ Runs the router unit **without constructing a backend or main inference model ad
 
 | Flag | Env Var | Default | Description |
 |---|---|---|---|
-| `-router-mode` | `HARNESS_ROUTER_MODE` | `off` | `off` \| `local` \| `jev` \| `http` |
+| `-router-mode` | `HARNESS_ROUTER_MODE` | `off` | `off` \| `local` \| `jev` \| `http` \| `hermes` |
+| `-router-commands` | `HARNESS_ROUTER_COMMANDS` | `""` | Hermes execution map from tool names to local paths and fixed arguments |
+| `-hermes-allow-paid` | `HARNESS_HERMES_ALLOW_PAID` | `false` | Enable Sail and HiAPI fallback with configured credentials |
 | `-router-tools` | `HARNESS_ROUTER_TOOLS` | `""` | Path to JSON tool catalog |
 | `-router-decision-endpoint` | `HARNESS_ROUTER_DECISION_ENDPOINT` | `""` | HTTP endpoint for `DecisionModel` (`http` mode) |
-| `-router-caller-endpoint` | `HARNESS_ROUTER_CALLER_ENDPOINT` | `""` | HTTP endpoint for `ToolCaller` (`http` mode) |
+| `-router-caller-endpoint` | `HARNESS_ROUTER_CALLER_ENDPOINT` | `""` | HTTP endpoint for `ToolCaller` (including Hermes binding) |
 | `-router-jev-bin` | `HARNESS_ROUTER_JEV_BIN` | `jev-decide` | Binary path for `JevDecisionModel` |
 | `-router-jev-provider` | `HARNESS_ROUTER_JEV_PROVIDER` | `""` | Provider flag passed to `jev-decide` |
 | `-router-needle-engine` | `HARNESS_ROUTER_NEEDLE_ENGINE` | `""` | Local `needle3` engine binary |
