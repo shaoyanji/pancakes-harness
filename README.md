@@ -207,7 +207,7 @@ port 8080. The other jobs are the repository's `test`, `vet`, `check` and
 | `tmux_capture` | `pane`, optional `lines` (1–100, default 20) and `wait_seconds` (0–5). Wait locally for exit and return status and recent output together. |
 | `tmux_new_session`, `tmux_new_window` | `job` and either a new session `name` or an existing `session` ID, respectively. |
 | `tmux_split` | `pane`, `job` and `direction` (`right` or `down`). |
-| `tmux_send` | `pane`, printable `text` (1–256 characters) and optional boolean `enter`. |
+| `tmux_send` | Job `pane`, Unicode `text` (1–256 characters excluding ASCII controls) and optional boolean `enter`. |
 | `tmux_interrupt`, `tmux_rerun`, `tmux_select` | `pane` to interrupt, rerun after exit, or focus. |
 | `tmux_resize` | `pane`, `direction` (left, right, up, down) and `cells` (1–50). |
 | `tmux_rename` | Session or window `target` and new `name`. |

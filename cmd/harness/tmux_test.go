@@ -150,6 +150,7 @@ func TestTmuxInteractivePanes(t *testing.T) {
 	if got := w.run(t, "capture", map[string]any{"pane": "%0"}); strings.Contains(got, literal) {
 		t.Fatal(got)
 	}
+	w.run(t, "send", map[string]any{"pane": "%2", "text": "\U0001F469\u200d\U0001F4BB", "enter": true})
 	w.run(t, "interrupt", map[string]any{"pane": "%2"})
 	if got := w.run(t, "capture", map[string]any{"pane": "%2", "wait_seconds": 3}); strings.Contains(got, " running") {
 		t.Fatalf("still running: %s", got)

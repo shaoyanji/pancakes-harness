@@ -159,8 +159,8 @@ def control(tool, args):
         validate(args, ("pane", "text"), ("enter",))
         text = args["text"]
         enter = args.get("enter", False)
-        if not 1 <= len(text) <= 256 or not text.isprintable() or type(enter) is not bool:
-            raise ValueError("expected printable text and optional boolean enter")
+        if not 1 <= len(text) <= 256 or re.search(r"[\x00-\x1f\x7f]", text) or type(enter) is not bool:
+            raise ValueError("expected text without ASCII controls and optional boolean enter")
         # Literal UTF-8 bytes cannot be parsed as tmux keys or command separators.
         keys = [f"{byte:02x}" for byte in text.encode()]
         if enter:
