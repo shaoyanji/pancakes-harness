@@ -14,7 +14,7 @@ This repository provides a thin core that:
 - routes requests through an **inference-independent router unit** (`internal/router`) with pluggable decision models and tool-call models
 - rebuilds context from local state
 - assembles model-bound packets under a strict envelope budget (14,336 bytes)
-- exposes a small local HTTP API (`/v1/route`, `/v1/turn`, `/v1/agent-call`, replay/health/metrics)
+- exposes a small [local HTTP API](SPEC.md#http-endpoints-harness-serve) for routing, turns, consults, branch forks, session replay, memory consolidation, health, and metrics
 
 Release line: `v0.4.0` (see [`SPEC.md`](SPEC.md) for the authoritative reconciled specification).
 
@@ -46,7 +46,7 @@ Every resolved `/v1/agent-call` leaves a **durable consult event** on the local 
 - compact selector explanation for inclusion, exclusion, and budget-pressure signals
 - consult manifest serializer version when a manifest exists
 
-The response artifact (the immediate answer) answers the caller. The consult event is the receipt — the first-class replayable object. This is what makes the kernel reviewable: any past consult can be replayed, exported, or compared without re-executing the full step.
+The response artifact (the immediate answer) answers the caller. The consult event is the receipt — the first-class replayable object. Session replay returns the recorded consult summaries for review without re-executing the full step.
 
 Consult manifest generation remains deterministic and stable, but it is a renderer-grade artifact derived from the same normalized boundary that produces the durable consult event.
 
@@ -160,15 +160,18 @@ nix run .#demo-cli -- --addr http://127.0.0.1:8080 --session-id demo --branch-id
 nix flake check
 
 # Build binaries
-nix build .#harness
-nix build .#demo-cli
+nix build .#harness .#demo-cli .#dream .#vox
 ```
 
 The flake packages:
 
-- `.#harness` - main harness binary
+- `.#harness` (also `.#default`) - main harness binary
 - `.#demo-cli` - demo CLI shell
-- `.#tests` - test suite (via `nix flake check`)
+- `.#dream` - `dream-daemon` memory consolidation binary
+- `.#vox` - `vox` explainer CLI
+
+The `tests` flake check runs `go vet ./...` and `go test -p 1 ./...`.
+Run it and the binary checks with `nix flake check`.
 
 Note: `nix develop` sets up the authoritative Go 1.23 toolchain matching `go.mod`.
 
@@ -232,7 +235,7 @@ EOF
 Example compact agent line:
 
 ```text
-[demo/main] agent resolved fp=4fb0d5a1e2c3 consult=yes bytes=640/14336 selector[in=recent_turn ex=non_local pressure=yes] answer=...
+[demo/main] agent resolved fp=4fb0d5a1e2c3 contract=agent_call.v1 consult=yes bytes=640/14336 selector[in=recent_turn ex=non_local pressure=yes] answer=...
 ```
 
 ### Demo flow: agent-call unresolved
@@ -247,10 +250,12 @@ EOF
 Example compact unresolved line:
 
 ```text
-[demo/] agent unresolved fp=- consult=no missing=scope
+[demo/] agent unresolved fp=- contract=agent_call.v1 consult=no missing=scope
 ```
 
 ## HTTP API
+
+See the [complete endpoint table](SPEC.md#http-endpoints-harness-serve) for routes beyond the turn and consult examples below.
 
 ### `POST /v1/turn`
 
@@ -302,7 +307,7 @@ Request:
 }
 ```
 
-Response:
+Response (abridged):
 
 ```json
 {
@@ -315,6 +320,7 @@ Response:
   "answer": "...",
   "tool_calls": [],
   "envelope_bytes": 225,
+  "contract": "agent_call.v1",
   "trace": {
     "packet_event_id": "...",
     "response_event_id": "...",
@@ -329,15 +335,11 @@ Response:
         "max_sentences": "1",
         "reply_style": "\"brief\""
       },
-      "selected_items": [
-        { "id": "branch:head", "kind": "ref", "ref": "branch:head", "bytes": 11 },
-        { "id": "tool:last", "kind": "ref", "ref": "tool:last", "bytes": 9 }
-      ],
       "byte_budget": 14336,
       "actual_bytes": 640,
       "compacted": false,
       "truncated": false,
-      "serializer_version": "consult_manifest.v1",
+      "serializer_version": "consult.v1",
       "task_summary": "Reply in one brief sentence."
     }
   }
@@ -355,12 +357,12 @@ curl -sS -X POST http://127.0.0.1:8080/v1/agent-call \
 Notes:
 
 - `refs` are optional hints in v1.
-- `allow_tools=false` blocks tool execution; if the model requests tools, API returns a clean error.
+- `allow_tools=false` blocks tool execution; if the model requests tools, the API returns `422` with `error.code = tools_disabled`.
 - `branch_id` is required for a resolved agent-call path; empty scope stays valid but unresolved and does not fabricate a consult manifest.
 
 #### Agent-call contract invariants
 
-- malformed boundary input returns structured `400` JSON (`error.code = malformed_boundary_input`).
+- malformed consult intent (for example, an empty task) returns structured `400` JSON (`error.code = malformed_boundary_input`); invalid JSON or a missing session ID returns `bad_request`.
 - valid unresolved intent returns `200` with `decision = unresolved`, `resolved = false`, populated `missing`, and no fabricated consult artifact.
 - resolved intent computes `fingerprint` from normalized post-preflight intent (not raw request ordering/spacing).
 - normalized-equivalent requests produce identical fingerprints.
@@ -384,7 +386,7 @@ Typical fields include:
 - `errors_total` by route
 - `packet_budget_rejections_total`
 - `compaction_stage_counts`
-- latencies (`turn`, `agent_call`, `model_call`, `replay`, `tool_call`, `packet_assembly`)
+- `latencies_ms` (for example, `turn_latency_ms`, `agent_call_latency_ms`, `replay_latency_ms`)
 - `envelope_bytes`, `body_bytes`
 - `backend_mode`, `model_mode`
 
@@ -399,7 +401,7 @@ The `scripts/` directory contains helpers for comparing harness egress against d
 | `benchmark_context_growth_reduced.sh` | Reduced matrix for repeatable larger runs |
 | `benchmark_report.sh` | Post-processes CSV output into a markdown report |
 
-All scripts compare three paths: direct naive full-context call, harness `/v1/turn`, and harness `/v1/agent-call`. They collect latency, egress envelope bytes, direct request body bytes, correctness (loose/strict), and compaction-stage hints.
+The benchmark runners compare three paths: direct Ollama, harness `/v1/turn`, and harness `/v1/agent-call`. The simple comparison reports average and maximum latency. The context-growth runs also record egress envelope bytes, direct request body bytes, correctness (loose/strict), and compaction-stage hints. The report script summarizes the context-growth CSV.
 
 See the [Benchmark Methodology](#benchmark-methodology) and [Benchmark Caveats](#benchmark-caveats-and-interpretation) sections below for interpretation guidance.
 
@@ -479,7 +481,7 @@ HARNESS_SERVE_PORT=8080
 
 ## Binary Help
 
-Both shipped binaries expose explicit help/version text for release verification:
+All four shipped binaries expose help and version output:
 
 ```bash
 go run ./cmd/harness -h
@@ -487,6 +489,10 @@ go run ./cmd/harness -version
 go run ./cmd/harness serve -h
 go run ./cmd/demo-cli --help
 go run ./cmd/demo-cli --version
+go run ./cmd/dream -h
+go run ./cmd/dream -version
+go run ./cmd/vox -h
+go run ./cmd/vox -version
 ```
 
 ## Operator Guidance
@@ -549,5 +555,5 @@ overrides these. Provider errors remain visible; no transcript is retained.
 - Resolved `/v1/agent-call` responses now attach a consult manifest in trace output
 - Froze and documented the current `/v1/agent-call` contract invariants
 - Added `cmd/demo-cli`, a small turn-based demo shell over the HTTP API
-- Added explicit `--help` and `--version` behavior for both binaries
+- Added explicit `--help` and `--version` behavior for harness and demo-cli
 - Added a minimal Nix flake packaging surface for cacheable CI builds
