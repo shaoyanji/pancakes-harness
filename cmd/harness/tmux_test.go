@@ -24,6 +24,7 @@ import (
 
 type tmuxWorkspace struct {
 	dir     string
+	socket  string
 	catalog router.Catalog
 	runner  *tools.Runner
 }
@@ -72,7 +73,7 @@ func newTmuxWorkspace(t *testing.T) tmuxWorkspace {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return tmuxWorkspace{dir, catalog, runner}
+	return tmuxWorkspace{dir, socket, catalog, runner}
 }
 
 func (w tmuxWorkspace) run(t *testing.T, op string, args map[string]any) string {
@@ -196,6 +197,28 @@ func TestTmuxIsolationAndValidation(t *testing.T) {
 	if got := b.run(t, "list", map[string]any{}); !strings.Contains(got, "same/demo") {
 		t.Fatalf("second workspace affected: %s", got)
 	}
+}
+
+func TestTmuxJobInputScope(t *testing.T) {
+	w := newTmuxWorkspace(t)
+	w.run(t, "new_session", map[string]any{"name": "one", "job": "demo"})
+	// Simulate an operator opening an unrelated interactive pane after attaching.
+	if out, err := exec.Command("tmux", "-L", w.socket, "split-window", "-d", "-t", "%0", "cat", "-u").CombinedOutput(); err != nil {
+		t.Fatalf("operator pane: %s %v", out, err)
+	}
+	checkBlocked := func(pane string) {
+		t.Helper()
+		resp := w.runner.Run(context.Background(), tools.Request{Tool: "tmux_send", CallID: "input",
+			Args: map[string]any{"pane": pane, "text": "hello"}})
+		if resp.OK || resp.Error == nil || resp.Error.Type != tools.ErrorTypeTool {
+			t.Fatalf("expected input blocked on %s: %+v", pane, resp)
+		}
+	}
+	checkBlocked("%1")
+	if err := exec.Command("tmux", "-L", w.socket, "set-window-option", "-t", "@0", "synchronize-panes", "on").Run(); err != nil {
+		t.Fatal(err)
+	}
+	checkBlocked("%0")
 }
 
 func TestTmuxListPages(t *testing.T) {

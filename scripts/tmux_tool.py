@@ -19,7 +19,9 @@ STATUS = ("#{?pane_dead,#{?pane_dead_signal,signal=#{pane_dead_signal},"
           "exited=#{pane_dead_status}},running}")
 ROW = (IDS + " #{session_name}/#{window_name} #{pane_width}x#{pane_height} "
        "#{?window_active,#{?pane_active,active ,},}" + STATUS)
-JOBS = {"test", "vet", "check", "build", "demo"}
+JOBS = {"test": "test", "vet": "vet", "check": "check", "build": "build", "demo": "tmux:demo"}
+JOB_PANE = ("#{m/r:^task --taskfile Taskfile[.]tmux[.]yml ("
+            + "|".join(JOBS.values()) + ")$,#{pane_start_command}}")
 
 
 def tmux(*args):
@@ -119,10 +121,21 @@ def start(tool, args):
             raise ValueError("expected right or down")
         axis = "-h" if args["direction"] == "right" else "-v"
         command = ["split-window", "-t", args["pane"], axis]
-    job = "tmux:demo" if args["job"] == "demo" else args["job"]
+    job = JOBS[args["job"]]
     # Multiple argv entries make tmux exec the fixed program directly.
     return tmux(*command, "-d", "-P", "-F", IDS, "-c", str(Path.cwd()),
                 "task", "--taskfile", "Taskfile.tmux.yml", job)
+
+
+def job_action(pane, command):
+    # Check the original argv in the server immediately before the action.
+    # An attached operator can add unrelated panes or enable broadcast input.
+    condition = JOB_PANE
+    if command.startswith("send-keys"):
+        condition = ("#{&&:" + JOB_PANE
+                     + ",#{&&:#{==:#{pane_dead},0},#{==:#{synchronize-panes},0}}}")
+    if tmux("if-shell", "-F", "-t", pane, condition, command, "display-message -p blocked"):
+        raise ValueError("expected an eligible workspace job with broadcast input disabled")
 
 
 def control(tool, args):
@@ -148,13 +161,11 @@ def control(tool, args):
         enter = args.get("enter", False)
         if not 1 <= len(text) <= 256 or not text.isprintable() or type(enter) is not bool:
             raise ValueError("expected printable text and optional boolean enter")
-        if not pane_status(pane).endswith(" running"):
-            raise ValueError("pane has exited")
         # Literal UTF-8 bytes cannot be parsed as tmux keys or command separators.
         keys = [f"{byte:02x}" for byte in text.encode()]
         if enter:
             keys.append("0d")
-        tmux("send-keys", "-t", pane, "-H", *keys)
+        job_action(pane, f"send-keys -t {pane} -H " + " ".join(keys))
     elif tool == "tmux_resize":
         validate(args, ("pane", "direction", "cells"))
         flag = {"left": "-L", "right": "-R", "up": "-U", "down": "-D"}.get(args["direction"])
@@ -166,11 +177,9 @@ def control(tool, args):
         if tool == "tmux_select":
             tmux("select-window", "-t", pane, ";", "select-pane", "-t", pane)
         elif tool == "tmux_rerun":
-            tmux("respawn-pane", "-t", pane)
+            job_action(pane, f"respawn-pane -t {pane}")
         elif tool == "tmux_interrupt":
-            if not pane_status(pane).endswith(" running"):
-                raise ValueError("pane has exited")
-            tmux("send-keys", "-t", pane, "C-c")
+            job_action(pane, f"send-keys -t {pane} C-c")
         else:
             raise ValueError("unknown operation")
     return tool + " " + pane + " OK"
