@@ -35,11 +35,29 @@ func Measure(req *http.Request) (assembler.Measurement, error) {
 	return measure(req, defaultTransport)
 }
 
+// MeasureForClient includes custom transport settings and current cookies
+// when selecting a batch. RoundTrip checks again with the actual headers.
+func MeasureForClient(client *http.Client, req *http.Request) (assembler.Measurement, error) {
+	if client.Jar != nil {
+		req = req.Clone(req.Context())
+		for _, cookie := range client.Jar.Cookies(req.URL) {
+			req.AddCookie(cookie)
+		}
+	}
+	base := transportFor(client)
+	return measure(withEncoding(req, base), base)
+}
+
 func measure(req *http.Request, base http.RoundTripper) (assembler.Measurement, error) {
 	if req.GetBody == nil {
 		return assembler.Measurement{}, errors.New("expected a replayable model request")
 	}
 	probe := req.Clone(req.Context())
+	if tr, ok := base.(*http.Transport); ok {
+		// Request.Write emits the same Connection header as a transport
+		// with keep-alives disabled, including when close is already set.
+		probe.Close = probe.Close || tr.DisableKeepAlives
+	}
 	if user := probe.URL.User; user != nil && probe.Header.Get("Authorization") == "" {
 		password, _ := user.Password()
 		probe.SetBasicAuth(user.Username(), password)
@@ -86,15 +104,20 @@ func measure(req *http.Request, base http.RoundTripper) (assembler.Measurement, 
 
 type boundedTransport struct{ base http.RoundTripper }
 
-// Check after http.Client adds cookies and credentials. No redirected request
-// can be sent under the size measurement of an earlier request.
-func (t boundedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+func withEncoding(req *http.Request, base http.RoundTripper) *http.Request {
 	// An injected transport (e.g. custom TLS) may otherwise add gzip
 	// after measurement. The default transport disables it.
-	if tr, ok := t.base.(*http.Transport); ok && !tr.DisableCompression && req.Header.Get("Accept-Encoding") == "" {
+	if tr, ok := base.(*http.Transport); ok && !tr.DisableCompression && req.Header.Get("Accept-Encoding") == "" {
 		req = req.Clone(req.Context())
 		req.Header.Set("Accept-Encoding", "identity")
 	}
+	return req
+}
+
+// Check after http.Client adds cookies and credentials. No redirected request
+// can be sent under the size measurement of an earlier request.
+func (t boundedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = withEncoding(req, t.base)
 	if req.ContentLength > assembler.MaxEnvelopeBytes {
 		req.Body.Close()
 		return nil, ErrBudgetExceeded
@@ -110,13 +133,16 @@ func (t boundedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.base.RoundTrip(req)
 }
 
+func transportFor(client *http.Client) http.RoundTripper {
+	if client.Transport != nil {
+		return client.Transport
+	}
+	return defaultTransport
+}
+
 func Do(client *http.Client, req *http.Request) (*http.Response, error) {
 	c := *client
-	base := c.Transport
-	if base == nil {
-		base = defaultTransport
-	}
-	c.Transport = boundedTransport{base: base}
+	c.Transport = boundedTransport{base: transportFor(client)}
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return c.Do(req)
 }

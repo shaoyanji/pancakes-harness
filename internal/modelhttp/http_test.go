@@ -16,6 +16,40 @@ import (
 	"pancakes-harness/internal/assembler"
 )
 
+func TestTransportConnectionCloseBudget(t *testing.T) {
+	var received atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var wire strings.Builder
+		fmt.Fprintf(&wire, "%s %s %s\r\nHost: %s\r\n", req.Method, req.RequestURI, req.Proto, req.Host)
+		req.Header.Write(&wire)
+		body, _ := io.ReadAll(req.Body)
+		received.Store(int64(wire.Len() + 2 + len(body)))
+	}))
+	defer upstream.Close()
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	call := func(size int) error {
+		req, err := http.NewRequest(http.MethodPost, upstream.URL, strings.NewReader(strings.Repeat("1", size)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := Do(client, req)
+		if res != nil {
+			res.Body.Close()
+		}
+		return err
+	}
+	if err := call(11000); err != nil {
+		t.Fatal(err)
+	}
+	size := 11000 + assembler.MaxEnvelopeBytes - int(received.Load())
+	if err := call(size); err != nil || received.Load() != assembler.MaxEnvelopeBytes {
+		t.Fatalf("exact limit: %d bytes, %v", received.Load(), err)
+	}
+	if err := call(size+1); !errors.Is(err, ErrBudgetExceeded) || received.Load() != assembler.MaxEnvelopeBytes {
+		t.Fatalf("over limit: %d bytes, %v", received.Load(), err)
+	}
+}
+
 func TestProxyEnvelope(t *testing.T) {
 	// Go caches environment proxy settings on first use. Use a fresh process
 	// so the test is independent of other clients and the developer's proxy.
