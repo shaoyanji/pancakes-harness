@@ -16,7 +16,7 @@ SOCKET = "pancakes-" + hashlib.sha256(os.fsencode(Path.cwd())).hexdigest()[:20]
 TMUX = ["tmux", "-u", "-L", SOCKET, "-f", "scripts/pancakes.tmux.conf"]
 IDS = "#{session_id} #{window_id} #{pane_id}"
 STATUS = ("#{?pane_dead,#{?pane_dead_signal,signal=#{pane_dead_signal},"
-          "exited=#{pane_dead_status}},running}")
+          "#{?#{==:#{pane_dead_status},},status pending,exited=#{pane_dead_status}}},running}")
 ROW = (IDS + " #{session_name}/#{window_name} #{pane_width}x#{pane_height} "
        "#{?window_active,#{?pane_active,active ,},}" + STATUS)
 JOBS = {"test": "test", "vet": "vet", "check": "check", "build": "build", "demo": "tmux:demo"}
@@ -88,7 +88,7 @@ def capture(args):
     deadline = time.monotonic() + integer(args.get("wait_seconds", 0), 0, 5)
     while True:
         state = pane_status(pane)
-        if not state.endswith(" running") or time.monotonic() >= deadline:
+        if not state.endswith((" running", " status pending")) or time.monotonic() >= deadline:
             break
         time.sleep(0.1)
     # Scrollback is capped in the server config. Join wrapped rows before

@@ -131,6 +131,29 @@ func TestTmuxLifecycle(t *testing.T) {
 	}
 }
 
+func TestTmuxCaptureWaitsForExitCode(t *testing.T) {
+	w := newTmuxWorkspace(t)
+	// tmux reports pane_dead as soon as the terminal closes, even when
+	// the process still has cleanup to do before returning its exit code.
+	const cleanup = `
+import os, signal, time
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+os.closerange(0, 256)
+time.sleep(0.8)
+os._exit(43)
+`
+	cmd := exec.Command("tmux", "-L", w.socket, "-f", "scripts/pancakes.tmux.conf",
+		"new-session", "-d", "python3", "-c", cleanup)
+	cmd.Dir = w.dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("start cleanup job: %s %v", out, err)
+	}
+	got := w.run(t, "capture", map[string]any{"pane": "%0", "wait_seconds": 3})
+	if !strings.HasPrefix(got, "%0 exited=43\n") {
+		t.Fatalf("missing final status: %q", got)
+	}
+}
+
 func TestTmuxCaptureWhitespace(t *testing.T) {
 	w := newTmuxWorkspace(t)
 	// tmux 3.2 pads short rows, so use a line wider than its initial allocation.
