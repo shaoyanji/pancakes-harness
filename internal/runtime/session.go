@@ -253,14 +253,10 @@ func (s *Session) handleUserTurn(ctx context.Context, branchID, text, externalCo
 			}, nil
 		case router.ActionExecuteTool:
 			if rd.ToolCall != nil && s.toolRunner != nil && s.toolRunner.HasTool(rd.ToolCall.Tool) {
-				argsAny := make(map[string]any, len(rd.ToolCall.Args))
-				for k, v := range rd.ToolCall.Args {
-					argsAny[k] = v
-				}
 				if err := s.executeToolCalls(ctx, branchID, []model.ToolCall{{
 					Tool:   rd.ToolCall.Tool,
 					CallID: s.nextEventID("router.tool"),
-					Args:   argsAny,
+					Args:   rd.ToolCall.Arguments(),
 				}}); err != nil {
 					return TurnResult{}, err
 				}

@@ -98,11 +98,7 @@ func (s *Session) runPlan(ctx context.Context, user eventlog.Event, external str
 			}
 		case router.ActionExecuteTool:
 			call := rd.ToolCall
-			args := make(map[string]any, len(call.Args))
-			for k, v := range call.Args {
-				args[k] = v
-			}
-			result, err := s.executeTool(ctx, branch, model.ToolCall{Tool: call.Tool, Args: args})
+			result, err := s.executeTool(ctx, branch, model.ToolCall{Tool: call.Tool, Args: call.Arguments()})
 			if err != nil {
 				return out, err
 			}
@@ -133,7 +129,7 @@ func (s *Session) runPlan(ctx context.Context, user eventlog.Event, external str
 func operationKey(step router.Step) string {
 	if step.Decision.Action == router.ActionExecuteTool {
 		call := step.Decision.ToolCall
-		args, _ := json.Marshal(call.Args)
+		args, _ := json.Marshal(call.Arguments())
 		return "tool:" + call.Tool + ":" + string(args)
 	}
 	if step.Query != "" {

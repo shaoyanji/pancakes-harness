@@ -164,11 +164,7 @@ func (r *Router) admitCall(question string, call ProposedCall, out *RouteDecisio
 	if r.toolGate == nil {
 		return true
 	}
-	args := make(map[string]any, len(call.Args))
-	for k, v := range call.Args {
-		args[k] = v
-	}
-	decision := r.toolGate.Check(question, tooling.Call{Name: call.Tool, Args: args})
+	decision := r.toolGate.Check(question, tooling.Call{Name: call.Tool, Args: call.Arguments()})
 	if decision.Verdict == tooling.Abstain {
 		out.Checks = append(out.Checks, Check{Rule: "tooling_gate", OK: false, Detail: decision.Reason})
 		out.Reason = "tooling gate abstained: " + decision.Reason

@@ -173,6 +173,20 @@ type ProposedCall struct {
 	Args       map[string]string `json:"args,omitempty"`
 	Confidence float64           `json:"confidence"`
 	Calls      int               `json:"calls"`
+	arguments  map[string]any
+}
+
+// Arguments preserves JSON types for execution while Args remains the string
+// projection used by Vox and the route API.
+func (c ProposedCall) Arguments() map[string]any {
+	if c.arguments != nil {
+		return c.arguments
+	}
+	args := make(map[string]any, len(c.Args))
+	for k, v := range c.Args {
+		args[k] = v
+	}
+	return args
 }
 
 // Choice is one labeled option evaluated by a DecisionModel.

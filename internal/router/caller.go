@@ -46,8 +46,13 @@ type wireToolCallResponse struct {
 // arguments fail closed, and ungrounded arguments surface ErrUngrounded.
 func ParseToolCall(raw []byte, catalog Catalog) (ProposedCall, bool, error) {
 	var w wireToolCallResponse
-	if err := json.Unmarshal(raw, &w); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&w); err != nil {
 		return ProposedCall{}, false, fmt.Errorf("parse tool caller output: %w", err)
+	}
+	if decoder.Decode(new(any)) != io.EOF {
+		return ProposedCall{}, false, fmt.Errorf("parse tool caller output: unexpected trailing data")
 	}
 	if len(w.Validation.Ungrounded) > 0 {
 		return ProposedCall{}, false, fmt.Errorf("%w: %s", ErrUngrounded, strings.Join(w.Validation.Ungrounded, ","))
@@ -79,6 +84,7 @@ func ParseToolCall(raw []byte, catalog Catalog) (ProposedCall, bool, error) {
 	return ProposedCall{
 		Tool:       spec.Name,
 		Args:       args,
+		arguments:  fc.Arguments,
 		Confidence: w.Confidence,
 		Calls:      len(w.FunctionCalls),
 	}, true, nil

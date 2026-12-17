@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"reflect"
@@ -155,5 +156,23 @@ func TestBindRequiresConfidentPlanAndBothWritePermissions(t *testing.T) {
 				t.Fatalf("Bind = %+v, %v, want %s with proposed call", got, err, tt.want)
 			}
 		})
+	}
+}
+
+func TestBoundArgumentTypes(t *testing.T) {
+	catalog := Catalog{Tools: []ToolSpec{{Name: "head", ReadOnly: true}}}
+	raw := []byte(`{"function_calls":[{"name":"head","arguments":{"lines":3,"option":false,"values":[12345678901234567890]}}]}`)
+	call, ok, err := ParseToolCall(raw, catalog)
+	if err != nil || !ok {
+		t.Fatalf("parse: %v", err)
+	}
+	r := New(Config{Catalog: catalog, ToolCaller: StaticToolCaller{OK: true, Call: call}})
+	got, err := r.Bind(context.Background(), "first three lines", "head", plannedVerdict(), false)
+	if err != nil || got.Action != ActionExecuteTool {
+		t.Fatalf("bind: %+v %v", got, err)
+	}
+	args, err := json.Marshal(got.ToolCall.Arguments())
+	if err != nil || string(args) != `{"lines":3,"option":false,"values":[12345678901234567890]}` || got.ToolCall.Args["lines"] != "3" {
+		t.Fatalf("execution JSON %s, legacy args %v", args, got.ToolCall.Args)
 	}
 }
