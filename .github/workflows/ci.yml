@@ -32,6 +32,9 @@ jobs:
       - name: Install Go Task for Cactus command tests
         run: go install github.com/go-task/task/v3/cmd/task@v3.39.2
 
+      - name: Ensure tmux is available for integration tests
+        run: tmux -V || (sudo apt-get update && sudo apt-get install -y tmux)
+
       - name: Vet
         run: go vet ./...
 

@@ -187,6 +187,42 @@ One `grep` call can search eight files with a share of that budget for each.
 Add another `cactus:<name>` task with its schema and a JSON adapter to extend
 the catalog, then restart the server.
 
+#### Workspace tmux jobs
+
+Use `-router-taskfile Taskfile.tmux.yml` in the server example above to add
+tmux to the file tools. Add `-router-allow-write` to let Hermes start or
+control jobs. The two reads also work with direct requests such as
+`/tool tmux_list show workspace jobs` and `/tool tmux_capture last 10 lines of %0`.
+
+Each workspace uses a dedicated tmux server shared by harness sessions in
+that directory. Jobs run detached and keep their panes after exit. Use
+`task -t Taskfile.tmux.yml tmux:attach` to watch them and Ctrl-b then d to
+detach. The interactive `demo` job connects to a running local harness on
+port 8080. The other jobs are the repository's `test`, `vet`, `check` and
+`build` tasks.
+
+| Tool | Arguments |
+|---|---|
+| `tmux_list` | Optional `offset` from the previous page. Each row includes session, window and pane IDs, names, size, focus and status. |
+| `tmux_capture` | `pane`, optional `lines` (1–100, default 20) and `wait_seconds` (0–5). Wait locally for exit and return status and recent output together. |
+| `tmux_new_session`, `tmux_new_window` | `job` and either a new session `name` or an existing `session` ID, respectively. |
+| `tmux_split` | `pane`, `job` and `direction` (`right` or `down`). |
+| `tmux_send` | `pane`, printable `text` (1–256 characters) and optional boolean `enter`. |
+| `tmux_interrupt`, `tmux_rerun`, `tmux_select` | `pane` to interrupt, rerun after exit, or focus. |
+| `tmux_resize` | `pane`, `direction` (left, right, up, down) and `cells` (1–50). |
+| `tmux_rename` | Session or window `target` and new `name`. |
+| `tmux_close` | Pane, window or session `target`. Closing the last session stops the workspace server. |
+
+Try a job without model credentials. Use the IDs returned by the first
+command in place of the example `$0` (session), `@0` (window) and `%0` (pane).
+
+```bash
+printf '%s' '{"tool":"tmux_new_session","call_id":"start","args":{"name":"checks","job":"vet"}}' | task -s -t Taskfile.tmux.yml cactus:tmux_new_session
+printf '%s' '{"tool":"tmux_capture","call_id":"read","args":{"pane":"%0","wait_seconds":5}}' | task -s -t Taskfile.tmux.yml cactus:tmux_capture
+printf '%s' '{"tool":"tmux_close","call_id":"close","args":{"target":"$0"}}' | task -s -t Taskfile.tmux.yml cactus:tmux_close
+nix develop -c go test ./cmd/harness -run Tmux -count=1 -v
+```
+
 #### Separate catalog and command map
 
 Give Cactus Needle 3 a tool catalog and bind executable adapters separately.

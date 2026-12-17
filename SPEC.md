@@ -164,6 +164,17 @@ bytes with an explicit omission marker. For `grep`, the optional
 The adapter validates every file before searching and divides the summary
 budget across labelled files. Taskfiles are trusted local configuration.
 
+The optional `Taskfile.tmux.yml` includes the file tools and 12 tmux tools.
+Only `tmux_list` and `tmux_capture` are read-only among the tmux tools.
+The adapter selects a separate tmux socket by workspace path. Session,
+window and pane IDs are local to that server's lifetime. Start, new-window
+and split return the three IDs in order. Jobs come from a fixed list of
+Go Task entries. The launcher returns immediately. Capture can wait up to
+five seconds locally and reports the pane process status separately from
+tool success. Lists page by row offset and captures retain the most recent
+UTF-8 output within the 1,024-byte summary budget. A failed job can be
+inspected and rerun until the pane is closed.
+
 #### Spine Durability and Egress Isolation
 
 - When the router runs inside a runtime turn, the kernel appends a durable `router.decision` event (`eventlog.KindRouterDecision`) to the local event spine.

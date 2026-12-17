@@ -124,7 +124,7 @@
             vendorHash = null;
             subPackages = ["cmd/harness"];
 
-            nativeCheckInputs = [pkgs.python3 pkgs.go-task pkgs.gnugrep pkgs.coreutils];
+            nativeCheckInputs = [pkgs.python3 pkgs.go-task pkgs.gnugrep pkgs.coreutils pkgs.tmux];
             doCheck = true;
             checkPhase = ''
               runHook preCheck
@@ -184,6 +184,7 @@
             gopls
             python3
             go-task
+            tmux
             nixfmt-rfc-style
           ];
 
