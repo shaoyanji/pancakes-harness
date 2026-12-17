@@ -2,12 +2,18 @@ package compactor
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"pancakes-harness/internal/eventlog"
+	"pancakes-harness/internal/modelhttp"
 )
 
 func TestMockCompactorBasic(t *testing.T) {
@@ -138,6 +144,64 @@ func TestMockCompactorCheckpoint(t *testing.T) {
 	}
 }
 
+func TestGeminiChunksWithinHTTPBudget(t *testing.T) {
+	t.Run("single merge", func(t *testing.T) { checkGeminiBatches(t, 7, 1) })
+	t.Run("multiple merge levels", func(t *testing.T) { checkGeminiBatches(t, 3800, 2) })
+	t.Run("no merge fits", func(t *testing.T) { checkGeminiBatches(t, 7000, 0) })
+}
+
+func checkGeminiBatches(t *testing.T, summaryBytes, wantMerges int) {
+	t.Helper()
+	var seen []string
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var req struct {
+			Contents []struct{ Parts []struct{ Text string } }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		prompt := req.Contents[0].Parts[0].Text
+		for _, line := range strings.Split(prompt, "\n") {
+			if strings.HasPrefix(line, "[test-") {
+				id, _, _ := strings.Cut(line[1:], "]")
+				seen = append(seen, id)
+			}
+		}
+		tree := fmt.Sprintf(`{"root":{"id":"root","kind":"root","summary":%q,"importance":1}}`, strings.Repeat("s", summaryBytes))
+		fmt.Fprintf(w, `{"candidates":[{"content":{"parts":[{"text":%q}]}}],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2}}`, tree)
+	}))
+	defer srv.Close()
+	c := NewGeminiCompactor(GeminiConfig{Endpoint: srv.URL})
+	req := CompactRequest{SessionID: "s", BranchID: "main"}
+	var ids []string
+	for i := 0; i < 24; i++ {
+		id := fmt.Sprintf("test-%d", i)
+		ids = append(ids, id)
+		req.Events = append(req.Events, eventlog.Event{
+			ID: id, Kind: eventlog.KindTurnUser, BranchID: "main",
+			Meta: map[string]any{"text": strings.Repeat("a&", 160)},
+		})
+	}
+	got, err := c.CompactContext(context.Background(), req)
+	if wantMerges == 0 {
+		if !errors.Is(err, modelhttp.ErrBudgetExceeded) || !slices.Equal(seen, ids) || calls != 3 {
+			t.Fatalf("expected bounded merge failure, events %v, %d calls, %v", seen, calls, err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := got.Metrics
+	if !slices.Equal(seen, ids) || !m.MergePass || m.ChunkCount != 3 || calls != m.ChunkCount+wantMerges ||
+		m.InputTokens != calls*7 || m.OutputTokens != calls*2 {
+		t.Fatalf("events %v, %d calls, metrics %+v", seen, calls, m)
+	}
+}
+
 func TestGeminiCompactorName(t *testing.T) {
 	c := NewGeminiCompactor(GeminiConfig{APIKey: "test-key"})
 	if c.Name() != "gemini-flash" {
@@ -152,13 +216,25 @@ func TestMockCompactorName(t *testing.T) {
 	}
 }
 
-func TestSplitIntoChunks(t *testing.T) {
+func TestBatchCountLimit(t *testing.T) {
+	adapter := NewGeminiAdapter(GeminiConfig{Endpoint: "http://127.0.0.1"})
+	// Keep the prompt tiny to exercise the count limit independently.
+	batch := func(t *testing.T, events []eventlog.SerializedEvent) [][]eventlog.SerializedEvent {
+		t.Helper()
+		chunks, err := fitBatches(context.Background(), adapter, events, "main",
+			func([]eventlog.SerializedEvent, string) (string, string) { return "compact", "data" })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return chunks
+	}
+
 	t.Run("small input returns single chunk", func(t *testing.T) {
 		events := make([]eventlog.SerializedEvent, 50)
 		for i := range events {
 			events[i] = eventlog.SerializedEvent{ID: fmt.Sprintf("evt-%d", i)}
 		}
-		chunks := splitIntoChunks(events, 200)
+		chunks := batch(t, events)
 		if len(chunks) != 1 {
 			t.Fatalf("expected 1 chunk for 50 events, got %d", len(chunks))
 		}
@@ -169,7 +245,7 @@ func TestSplitIntoChunks(t *testing.T) {
 		for i := range events {
 			events[i] = eventlog.SerializedEvent{ID: fmt.Sprintf("evt-%d", i)}
 		}
-		chunks := splitIntoChunks(events, 200)
+		chunks := batch(t, events)
 		if len(chunks) != 3 {
 			t.Fatalf("expected 3 chunks for 500 events with max 200, got %d", len(chunks))
 		}
@@ -190,14 +266,14 @@ func TestSplitIntoChunks(t *testing.T) {
 		for i := range events {
 			events[i] = eventlog.SerializedEvent{ID: fmt.Sprintf("evt-%d", i)}
 		}
-		chunks := splitIntoChunks(events, 200)
+		chunks := batch(t, events)
 		if len(chunks) != 2 {
 			t.Fatalf("expected 2 chunks for exactly 400 events, got %d", len(chunks))
 		}
 	})
 
 	t.Run("empty input returns empty", func(t *testing.T) {
-		chunks := splitIntoChunks(nil, 200)
+		chunks := batch(t, nil)
 		if len(chunks) != 0 {
 			t.Fatalf("expected 0 chunks for nil, got %d", len(chunks))
 		}

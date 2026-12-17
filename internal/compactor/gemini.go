@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"pancakes-harness/internal/assembler"
 	"pancakes-harness/internal/eventlog"
 	"pancakes-harness/internal/modelhttp"
 )
@@ -89,22 +90,23 @@ func (a *GeminiAdapter) Name() string { return "gemini-compactor" }
 // Compact sends the full event list to Gemini with a responseSchema and
 // returns the raw structured JSON output.
 func (a *GeminiAdapter) Compact(ctx context.Context, events []eventlog.SerializedEvent, sessionID, branchID string) (CompactionResult, error) {
-	started := time.Now()
-
 	systemPrompt, userPrompt := BuildCompactionPrompt(events, branchID)
+	return a.compact(ctx, systemPrompt, userPrompt, sessionID, branchID)
+}
 
+func (a *GeminiAdapter) request(ctx context.Context, systemPrompt, userPrompt string) (*http.Request, error) {
 	reqBody := a.buildRequest(systemPrompt, userPrompt)
 
 	reqJSON, err := json.Marshal(reqBody)
 	if err != nil {
-		return CompactionResult{}, fmt.Errorf("marshal gemini request: %w", err)
+		return nil, fmt.Errorf("marshal gemini request: %w", err)
 	}
 
 	endpoint := fmt.Sprintf("%s/models/%s:generateContent", a.cfg.Endpoint, a.cfg.Model)
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqJSON))
 	if err != nil {
-		return CompactionResult{}, fmt.Errorf("create http request: %w", err)
+		return nil, fmt.Errorf("create http request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
@@ -115,6 +117,25 @@ func (a *GeminiAdapter) Compact(ctx context.Context, events []eventlog.Serialize
 		httpReq.Header.Set("x-goog-api-key", a.cfg.APIKey)
 	}
 
+	return httpReq, nil
+}
+
+func (a *GeminiAdapter) fits(ctx context.Context, systemPrompt, userPrompt string) (bool, error) {
+	req, err := a.request(ctx, systemPrompt, userPrompt)
+	if err != nil {
+		return false, err
+	}
+	defer req.Body.Close()
+	m, err := modelhttp.MeasureForClient(a.client, req)
+	return m.EnvelopeBytes <= assembler.MaxEnvelopeBytes, err
+}
+
+func (a *GeminiAdapter) compact(ctx context.Context, systemPrompt, userPrompt, sessionID, branchID string) (CompactionResult, error) {
+	started := time.Now()
+	httpReq, err := a.request(ctx, systemPrompt, userPrompt)
+	if err != nil {
+		return CompactionResult{}, err
+	}
 	resp, err := modelhttp.Do(a.client, httpReq)
 	if err != nil {
 		return CompactionResult{}, fmt.Errorf("gemini request failed: %w", err)
@@ -152,46 +173,8 @@ func (a *GeminiAdapter) CompactWithCustomPrompts(
 	systemPrompt, userPrompt,
 	sessionID, branchID string,
 ) (rawJSON []byte, inputTokens, outputTokens int, latency time.Duration, err error) {
-	started := time.Now()
-
-	reqBody := a.buildRequest(systemPrompt, userPrompt)
-	reqJSON, err := json.Marshal(reqBody)
-	if err != nil {
-		return nil, 0, 0, 0, fmt.Errorf("marshal merge request: %w", err)
-	}
-
-	endpoint := fmt.Sprintf("%s/models/%s:generateContent", a.cfg.Endpoint, a.cfg.Model)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqJSON))
-	if err != nil {
-		return nil, 0, 0, 0, fmt.Errorf("create merge request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	if a.cfg.BearerToken != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+a.cfg.BearerToken)
-	} else if a.cfg.APIKey != "" {
-		httpReq.Header.Set("x-goog-api-key", a.cfg.APIKey)
-	}
-
-	resp, err := modelhttp.Do(a.client, httpReq)
-	if err != nil {
-		return nil, 0, 0, 0, fmt.Errorf("merge request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, 0, 0, 0, fmt.Errorf("read merge response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, 0, 0, 0, fmt.Errorf("merge API error (status %d): %s", resp.StatusCode, truncate(string(body), 500))
-	}
-
-	outputJSON, inputTokens, outputTokens, err := extractGeminiContent(body)
-	if err != nil {
-		return nil, 0, 0, 0, err
-	}
-
-	return outputJSON, inputTokens, outputTokens, time.Since(started), nil
+	result, err := a.compact(ctx, systemPrompt, userPrompt, sessionID, branchID)
+	return result.RawJSON, result.InputTokens, result.OutputTokens, result.Latency, err
 }
 
 // buildRequest constructs the Gemini generateContent request with responseSchema.
