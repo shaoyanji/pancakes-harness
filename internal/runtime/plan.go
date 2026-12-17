@@ -42,6 +42,15 @@ func (s *Session) runPlan(ctx context.Context, user eventlog.Event, external str
 		step, err := s.router.Next(ctx, in)
 		s.observeLatency("router_latency_ms", time.Since(started))
 		if err != nil {
+			// A caller can fail after a valid planner response. Retain that
+			// exchange even when the binding request itself was over budget.
+			if step.EnvelopeBytes > 0 {
+				step.Decision.Reason = "tool binding failed"
+				out.PacketEnvelopeBytes = step.EnvelopeBytes
+				if persistErr := s.recordStep(ctx, branch, n, step, inputs); persistErr != nil {
+					return out, errors.Join(err, persistErr)
+				}
+			}
 			if errors.Is(err, router.ErrBudgetExceeded) {
 				s.incPacketBudgetRejection()
 				if persistErr := s.planEvent(ctx, branch, eventlog.KindPacketRejected, nil, map[string]any{"reason": err.Error()}); persistErr != nil {

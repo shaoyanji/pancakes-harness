@@ -29,6 +29,11 @@ type exchange struct {
 
 func plannerServer(t *testing.T, db *backend.MemoryBackend, steps ...exchange) http.Handler {
 	t.Helper()
+	return plannerWithCaller(t, db, router.ReplayToolCaller{Path: filepath.Join("..", "vox", "testdata", "needle-hostname.json")}, steps...)
+}
+
+func plannerWithCaller(t *testing.T, db *backend.MemoryBackend, caller router.ToolCaller, steps ...exchange) http.Handler {
+	t.Helper()
 	var calls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := int(calls.Add(1)) - 1
@@ -71,7 +76,7 @@ print(json.dumps(dict(ok=True, call_id=r["call_id"], result={"raw":"raw-payload"
 	}})
 	route := router.New(router.Config{
 		Planner:    hermes.NewForTest(upstream.URL),
-		ToolCaller: router.ReplayToolCaller{Path: filepath.Join("..", "vox", "testdata", "needle-hostname.json")},
+		ToolCaller: caller,
 		Catalog: router.Catalog{Tools: []router.ToolSpec{
 			{Name: "host_name", Description: "hostname", ReadOnly: true, Parameters: json.RawMessage(`{"description":"SCHEMA"}`)},
 			{Name: "unbound_tool"},
@@ -204,4 +209,26 @@ func TestExternalRecallReceipts(t *testing.T) {
 		}
 	}
 	t.Fatal("packet omitted durable external reference")
+}
+
+func TestHermesBindingFailureReceipts(t *testing.T) {
+	db := backend.NewMemoryBackend()
+	h := plannerWithCaller(t, db, router.StaticToolCaller{Err: router.ErrBudgetExceeded}, exchange{"host_name", "", hostStep})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/turn", strings.NewReader(`{"session_id":"s","text":"hostname"}`)))
+	if rec.Code != 500 {
+		t.Fatalf("expected binding failure, got %d", rec.Code)
+	}
+	events, err := db.ListEventsBySession(context.Background(), "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kinds []string
+	for _, e := range events {
+		kinds = append(kinds, e.Kind)
+	}
+	want := []string{eventlog.KindTurnUser, eventlog.KindPacketSent, eventlog.KindResponseReceived, eventlog.KindRouterDecision, eventlog.KindPacketRejected}
+	if !slices.Equal(kinds, want) {
+		t.Fatalf("receipts %v", kinds)
+	}
 }
