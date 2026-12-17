@@ -98,6 +98,9 @@ func TestTaskfileOperations(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "large"), []byte(strings.Repeat("雪", 500)), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "binary"), []byte("\x00Atlas\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	cfg, err := parseServeConfig([]string{
 		"-router-mode", "hermes", "-router-taskfile", filepath.Join(dir, "Taskfile.yml"),
 		"-router-needle-engine", "needle3", "-router-needle-weights", "weights",
@@ -123,6 +126,8 @@ func TestTaskfileOperations(t *testing.T) {
 	}{
 		{"literal grep", "grep", map[string]any{"path": file, "pattern": literal}, "2:" + literal},
 		{"no match", "grep", map[string]any{"path": file, "pattern": "absent"}, "No matches."},
+		{"binary match", "grep", map[string]any{"path": "binary", "pattern": "Atlas"}, "Binary file matches."},
+		{"binary no match", "grep", map[string]any{"path": "binary", "pattern": "absent"}, "No matches."},
 		{"head", "head", map[string]any{"path": file, "lines": 1}, "first"},
 		{"decimal count", "head", map[string]any{"path": file, "lines": json.Number("1.0")}, "first"},
 		{"exponent count", "tail", map[string]any{"path": file, "lines": json.Number("1e0")}, "last"},

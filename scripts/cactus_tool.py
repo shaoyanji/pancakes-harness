@@ -58,6 +58,10 @@ def read_file(argv, path):
         return "No matches.", False
     if status != 0:
         raise ValueError("command failed")
+    # grep -n prefixes text matches with a line number. Binary matches
+    # produce a notice on stderr (GNU) or an unnumbered notice on stdout.
+    if argv[0] == "grep" and not output[:1].isdigit():
+        return "Binary file matches.", False
     text = output.decode("utf-8")
     if argv[0] == "wc":
         return text.strip(), False

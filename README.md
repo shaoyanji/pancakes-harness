@@ -132,7 +132,7 @@ nix develop -c go test ./cmd/harness -run Task -count=1 -v
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `grep` | `path`, `pattern` | Literal matches with line numbers, or `No matches.` |
+| `grep` | `path`, `pattern` | Numbered literal matches, `Binary file matches.` or `No matches.` |
 | `head`, `tail` | `path`, optional integer `lines` (1–50, default 10) | First or last lines |
 | `wc` | `path` | Newline count |
 
