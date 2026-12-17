@@ -788,17 +788,18 @@ func (s *Server) handleDream(w http.ResponseWriter, r *http.Request) {
 		sessionID = "demo"
 	}
 
+	if !dreamEnabled {
+		writeJSON(w, http.StatusOK, dreamResponse{
+			OK:           false,
+			Triggered:    false,
+			Reason:       "dream daemon not configured",
+			DreamEnabled: false,
+		})
+		return
+	}
+
 	// If trigger=true, force execute regardless of thresholds
 	if req.Trigger {
-		if s.cfg.DreamDaemon == nil {
-			writeJSON(w, http.StatusOK, dreamResponse{
-				OK:           false,
-				Triggered:    false,
-				Reason:       "dream daemon not configured",
-				DreamEnabled: false,
-			})
-			return
-		}
 		result, err := s.cfg.DreamDaemon.Execute(r.Context(), sessionID)
 		if err != nil {
 			s.cfg.Metrics.IncError(route)
@@ -822,7 +823,7 @@ func (s *Server) handleDream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Normal check: only execute if daemon says it should dream
-	if s.cfg.DreamDaemon == nil || !s.cfg.DreamDaemon.ShouldDream() {
+	if !s.cfg.DreamDaemon.ShouldDream() {
 		writeJSON(w, http.StatusOK, dreamResponse{
 			OK:           true,
 			Triggered:    false,
