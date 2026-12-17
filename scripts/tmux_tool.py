@@ -86,10 +86,18 @@ def capture(args):
     pane = args["pane"]
     lines = integer(args.get("lines", 20), 1, 100)
     deadline = time.monotonic() + integer(args.get("wait_seconds", 0), 0, 5)
+    pending_polls = 0
     while True:
         state = pane_status(pane)
         if not state.endswith((" running", " status pending")) or time.monotonic() >= deadline:
             break
+        if state.endswith(" status pending"):
+            pending_polls += 1
+            if pending_polls == 2:
+                # tmux can miss a child exit and leave its status pending.
+                # One no-op child wakes the server's SIGCHLD handler so it
+                # reaps outstanding jobs and fires their pane-died hooks.
+                tmux("run-shell", "-b", "true")
         time.sleep(0.1)
     # Scrollback is capped in the server config. Join wrapped rows before
     # selecting logical lines, including long lines in narrow panes.
