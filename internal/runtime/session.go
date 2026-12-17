@@ -550,7 +550,7 @@ func (s *Session) assembleForBranch(ctx context.Context, branchID, externalConte
 		}
 	}
 
-	selected, explanation := egress.SelectWithExplanation(candidates)
+	selected := egress.Select(candidates)
 	working := make([]assembler.WorkingItem, 0, len(selected))
 	for _, sel := range selected {
 		if !sel.Include {
@@ -597,6 +597,25 @@ func (s *Session) assembleForBranch(ctx context.Context, branchID, externalConte
 		_ = s.backendAppendEvent(ctx, rej)
 		return assembler.Result{}, nil, egress.Explanation{}, ErrPacketBudgetRejected
 	}
+	// The adapter's byte limit can remove turns or replace their text with
+	// references. Derive both receipt fields from what survived assembly.
+	sent := make(map[string]assembler.WorkingItem, len(packet.Body.WorkingSet))
+	for _, item := range packet.Body.WorkingSet {
+		sent[item.ID] = item
+	}
+	for i := range selected {
+		sel := &selected[i]
+		if !sel.Include {
+			continue
+		}
+		item, ok := sent[sel.ID]
+		if !ok {
+			sel.Include = false
+			sel.Reason = egress.ReasonBudgetFit
+		}
+		sel.Text, sel.SummaryRef, sel.BlobRef = item.Text, item.SummaryRef, item.BlobRef
+	}
+	explanation := egress.Explain(selected)
 	explanation.BudgetPressure = packet.Stage > 0 || packet.ExternalContextStatus == "dropped_budget"
 	s.observeSelectionExplanation(explanation)
 

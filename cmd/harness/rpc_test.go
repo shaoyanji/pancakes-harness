@@ -28,9 +28,9 @@ func TestRPCModelTransport(t *testing.T) {
 	}
 	defer listener.Close()
 	prompt := strings.Repeat("界", 6000)
-	sizes := make(chan int, 2)
+	packets := make(chan json.RawMessage, 3)
 	go func() {
-		for range 2 {
+		for range 3 {
 			conn, err := listener.Accept()
 			if err != nil {
 				return
@@ -49,7 +49,7 @@ func TestRPCModelTransport(t *testing.T) {
 				t.Errorf("invalid RPC request, packet bytes %d, error %v", len(call.Params), err)
 				return
 			}
-			sizes <- len(call.Params)
+			packets <- call.Params
 			fmt.Fprintln(conn, `{"jsonrpc":"2.0","id":1,"result":{"decision":"answer","answer":"ok"}}`)
 		}
 	}()
@@ -59,7 +59,7 @@ func TestRPCModelTransport(t *testing.T) {
 	if run(append(flags, prompt), nil, &out, &stderr, getenv) != 0 || !strings.Contains(out.String(), "answer: ok") {
 		t.Fatalf("one-shot failed: %s", stderr.String())
 	}
-	if size := <-sizes; size <= assembler.MaxEnvelopeBytes || !strings.Contains(out.String(), fmt.Sprintf("envelope_bytes: %d", size)) {
+	if size := len(<-packets); size <= assembler.MaxEnvelopeBytes || !strings.Contains(out.String(), fmt.Sprintf("envelope_bytes: %d", size)) {
 		t.Fatalf("incorrect packet size %d: %s", size, out.String())
 	}
 	t.Log(out.String())
@@ -76,20 +76,43 @@ func TestRPCModelTransport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := strings.NewReader(`{"session_id":"rpc","branch_id":"main","refs":["branch:head"],"task":"` + prompt + `"}`)
-	rec := httptest.NewRecorder()
-	api.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/agent-call", body))
-	var result struct {
+	type response struct {
 		EnvelopeBytes int `json:"envelope_bytes"`
 		Trace         struct {
 			Manifest consult.Manifest `json:"consult_manifest"`
 		} `json:"trace"`
 	}
-	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &result) != nil || result.Trace.Manifest.ByteBudget != 20000 {
-		t.Fatalf("consult status %d, budget %d", rec.Code, result.Trace.Manifest.ByteBudget)
+	consultTurn := func(task string) (consult.Manifest, assembler.PacketBody) {
+		t.Helper()
+		body := strings.NewReader(`{"session_id":"rpc","branch_id":"main","refs":["branch:head"],"task":"` + task + `"}`)
+		rec := httptest.NewRecorder()
+		api.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/agent-call", body))
+		var result response
+		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &result) != nil || result.Trace.Manifest.ByteBudget != 20000 {
+			t.Fatalf("consult status %d, budget %d", rec.Code, result.Trace.Manifest.ByteBudget)
+		}
+		raw := <-packets
+		if len(raw) != result.EnvelopeBytes || len(raw) > 20000 {
+			t.Fatalf("consult packet %d reported %d", len(raw), result.EnvelopeBytes)
+		}
+		var packet assembler.PacketBody
+		if err := json.Unmarshal(raw, &packet); err != nil {
+			t.Fatal(err)
+		}
+		return result.Trace.Manifest, packet
 	}
-	if size := <-sizes; size != result.EnvelopeBytes || size > 20000 {
-		t.Fatalf("consult packet %d reported %d", size, result.EnvelopeBytes)
+	consultTurn(prompt)
+	manifest, packet := consultTurn(prompt + " follow-up")
+	if packet.CompactStage != 5 || len(packet.WorkingSet) != 1 {
+		t.Fatalf("expected one item after compaction, stage %d", packet.CompactStage)
+	}
+	sent := packet.WorkingSet[0]
+	if len(manifest.SelectedItems) != 1 || manifest.SelectedItems[0].ID != sent.ID || manifest.SelectedItems[0].Bytes != len(sent.Text) {
+		t.Fatalf("receipt lists %d items, expected only %s", len(manifest.SelectedItems), sent.ID)
+	}
+	selection := manifest.Selection
+	if selection == nil || !selection.BudgetPressure || len(selection.Included) != 1 || selection.Included[0].ID != sent.ID {
+		t.Fatalf("selection did not match compacted packet: %+v", selection)
 	}
 }
 

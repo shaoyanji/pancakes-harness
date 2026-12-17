@@ -12,13 +12,8 @@ const (
 )
 
 func Select(candidates []Candidate) []Selected {
-	selected, _ := SelectWithExplanation(candidates)
-	return selected
-}
-
-func SelectWithExplanation(candidates []Candidate) ([]Selected, Explanation) {
 	if len(candidates) == 0 {
-		return nil, Explanation{}
+		return nil
 	}
 	// Find the latest non-excluded candidate and count excluded spine-only
 	// operational records (router.*, consult.*, preprocess.*, compaction.*,
@@ -42,9 +37,6 @@ func SelectWithExplanation(candidates []Candidate) ([]Selected, Explanation) {
 	}
 
 	out := make([]Selected, 0, len(candidates))
-	var explanation Explanation
-	includedCounts := make(map[ReasonCode]int)
-	excludedCounts := make(map[ReasonCode]int)
 	for i, c := range candidates {
 		sel := Selected{
 			ID:              c.ID,
@@ -128,6 +120,21 @@ func SelectWithExplanation(candidates []Candidate) ([]Selected, Explanation) {
 			sel.Reason = ReasonBranchLocality
 		}
 		out = append(out, sel)
+	}
+	return out
+}
+
+func SelectWithExplanation(candidates []Candidate) ([]Selected, Explanation) {
+	selected := Select(candidates)
+	return selected, Explain(selected)
+}
+
+// Explain derives the bounded samples and reason counts from the final selection.
+func Explain(selected []Selected) Explanation {
+	var explanation Explanation
+	includedCounts := make(map[ReasonCode]int)
+	excludedCounts := make(map[ReasonCode]int)
+	for _, sel := range selected {
 		item := ItemReason{
 			ID:              sel.ID,
 			Kind:            sel.Kind,
@@ -147,7 +154,7 @@ func SelectWithExplanation(candidates []Candidate) ([]Selected, Explanation) {
 	}
 	explanation.DominantInclusionReasons = dominantReasons(includedCounts)
 	explanation.DominantExclusionReasons = dominantReasons(excludedCounts)
-	return out, explanation
+	return explanation
 }
 
 func isLargeAndStale(c Candidate, latestOrdinal, excludedAfter int) bool {
