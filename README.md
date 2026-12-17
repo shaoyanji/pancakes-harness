@@ -91,8 +91,11 @@ go run ./cmd/harness serve -router-mode hermes
 Each step sends one stateless message. The planner can answer immediately,
 search the current branch by keyword, request one tool, or escalate. The next
 step gets the question, the latest observation and an optional 256-byte note.
-A sufficient tool summary can end a turn immediately. The default limit is
-four decisions, with the last reserved for an answer or escalation.
+A sufficient tool summary can end a turn immediately. By default a turn has
+four reasoning steps and four total Hermes attempts, including retries.
+Set `-hermes-max-requests` to change the attempt limit. The last remaining
+step or attempt is for an answer or escalation. Repeating an operation stops
+the turn. A lookup that adds no evidence leaves one final decision.
 
 The planner follows the [20 Hermes fallbacks](internal/hermes/providers.go)
 pinned from `shaoyanji/nixconfig` at `f97efe0`. Set `ORCAROUTER_API_KEY` or
@@ -109,7 +112,30 @@ Each query returns up to three complete facts in 1,024 JSON bytes. The harness
 removes the index at the end of the turn. See [the planner contract](SPEC.md#hermes-planner)
 for selection limits and packet receipts.
 
-#### Go Task tools for Cactus
+#### Choose the model for each lane
+
+- **Decision** — Start a request with `/tool head first line of notes.txt` to
+  select a read locally. For natural language, `-hermes-decision jev` or
+  `-hermes-decision http -router-decision-endpoint URL` lets a classifier
+  choose one available read when the summary alone would answer the question.
+- **Tool arguments** — Use a local Needle engine or `-router-caller-endpoint URL`
+  for an HTTP caller. Either receives the selected schema and subtask.
+  A direct read skips Hermes entirely. Separate decision and caller requests
+  count against their own providers' quotas.
+- **Reasoning** — Hermes handles uncertain choices, recall and multi-step
+  synthesis. Use `-router-preferences user.md -router-preferences design.md`
+  to load optional Markdown rules at startup. For example,
+
+  ```markdown
+  - [style:*] Use British spelling.
+  - [style:chart] Label the axes with units.
+  ```
+
+  Only tagged bullets with a matching whole word or `*` enter the reasoning
+  prompt. The harness selects complete rules in file order within 256 bytes.
+  The current request takes priority. Untagged notes stay local.
+
+#### Go Task tools
 
 Run from the repository root with Go Task, Python 3, grep and coreutils on
 `PATH`. The Nix development shell provides these dependencies.
@@ -121,7 +147,7 @@ go run ./cmd/harness serve -router-mode hermes -router-taskfile Taskfile.yml \
 
 The harness discovers the `cactus:` tasks once at startup. Each task's `desc`
 describes the operation and its JSON `summary` defines the parameter schema
-and read-only flag. Cactus receives one schema per call. Task runs the fixed
+and read-only flag. Any configured tool caller can use this catalog. Task runs the fixed
 command with the harness request on stdin. To exercise a task directly or
 run the tests without model credentials, use
 
@@ -132,12 +158,13 @@ nix develop -c go test ./cmd/harness -run Task -count=1 -v
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `grep` | `path`, `pattern` | Numbered literal matches, `Binary file matches.` or `No matches.` |
+| `grep` | `path`, `pattern`, optional `additional_paths` array (up to 7) | Numbered literal matches, `Binary file matches.` or `No matches.` per file |
 | `head`, `tail` | `path`, optional integer `lines` (1–50, default 10) | First or last lines |
 | `wc` | `path` | Newline count |
 
 The supplied tasks read regular, non-hidden files relative to the Taskfile
 directory. The adapter marks outputs over 1,024 bytes with `[more output omitted]`.
+One `grep` call can search eight files with a share of that budget for each.
 Add another `cactus:<name>` task with its schema and a JSON adapter to extend
 the catalog, then restart the server.
 

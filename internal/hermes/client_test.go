@@ -139,6 +139,25 @@ func TestCredentialAndPaidGates(t *testing.T) {
 	}
 }
 
+func TestAttemptBudgetIncludesFailedProviders(t *testing.T) {
+	var calls atomic.Int32
+	client := fixture(t, false, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			http.Error(w, "try next", 429)
+			return
+		}
+		io.WriteString(w, success)
+	})
+	t.Setenv("NVIDIA_API_KEY", "test")
+	t.Setenv("OPENROUTER_API_KEY", "test")
+	result, err := client.CompleteWithin(context.Background(), "pick", 2, func(string) error {
+		return errors.New("invalid decision")
+	})
+	if !errors.Is(err, ErrAttemptLimit) || calls.Load() != 2 || result.Attempts != 2 || result.TotalBytes <= result.EnvelopeBytes {
+		t.Fatalf("attempt budget: %+v, calls=%d, err=%v", result, calls.Load(), err)
+	}
+}
+
 func TestEnvelopeBoundary(t *testing.T) {
 	var calls atomic.Int32
 	var received atomic.Int64

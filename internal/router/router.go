@@ -17,6 +17,8 @@ type Config struct {
 	ToolCaller    ToolCaller
 	DecisionModel DecisionModel
 	Planner       *hermes.Client
+	MaxRequests   int // Hermes provider attempts per turn, including fallback.
+	Preferences   Preferences
 	Policy        Policy
 	// ToolGate optionally adds deterministic filesystem/registry grounding
 	// checks on top of catalog validation.
@@ -31,17 +33,24 @@ type Router struct {
 	toolCaller    ToolCaller
 	decisionModel DecisionModel
 	planner       *hermes.Client
+	maxRequests   int
+	preferences   Preferences
 	policy        Policy
 	toolGate      *tooling.Gate
 }
 
 // New constructs a Router with normalized policy defaults.
 func New(cfg Config) *Router {
+	if cfg.MaxRequests <= 0 {
+		cfg.MaxRequests = DefaultMaxRequests
+	}
 	return &Router{
 		catalog:       cfg.Catalog,
 		toolCaller:    cfg.ToolCaller,
 		decisionModel: cfg.DecisionModel,
 		planner:       cfg.Planner,
+		maxRequests:   cfg.MaxRequests,
+		preferences:   cfg.Preferences,
 		policy:        cfg.Policy.normalized(),
 		toolGate:      cfg.ToolGate,
 	}
@@ -68,7 +77,7 @@ func (r *Router) Status() Status {
 		return Status{Enabled: false}
 	}
 	name := decisionName(r.decisionModel)
-	if r.Planning() {
+	if r.Planning() && r.decisionModel == nil {
 		name = "hermes"
 	}
 	return Status{

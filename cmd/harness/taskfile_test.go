@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"pancakes-harness/internal/backend"
@@ -126,6 +127,11 @@ func TestTaskfileOperations(t *testing.T) {
 	}{
 		{"literal grep", "grep", map[string]any{"path": file, "pattern": literal}, "2:" + literal},
 		{"no match", "grep", map[string]any{"path": file, "pattern": "absent"}, "No matches."},
+		{"batch grep", "grep", map[string]any{"path": file, "additional_paths": []string{"binary"}, "pattern": "Atlas"}, fmt.Sprintf("%q: No matches.\n\"binary\": Binary file matches.", file)},
+		{"batch invalid path", "grep", map[string]any{"path": file, "additional_paths": []string{"link"}, "pattern": literal}, ""},
+		{"batch invalid type", "grep", map[string]any{"path": file, "additional_paths": "binary", "pattern": literal}, ""},
+		{"batch too large", "grep", map[string]any{"path": file, "additional_paths": strings.Fields(strings.Repeat("binary ", 8)), "pattern": literal}, ""},
+		{"batch unsupported", "wc", map[string]any{"path": file, "additional_paths": []string{"binary"}}, ""},
 		{"binary match", "grep", map[string]any{"path": "binary", "pattern": "Atlas"}, "Binary file matches."},
 		{"binary no match", "grep", map[string]any{"path": "binary", "pattern": "absent"}, "No matches."},
 		{"head", "head", map[string]any{"path": file, "lines": 1}, "first"},
@@ -162,6 +168,12 @@ func TestTaskfileOperations(t *testing.T) {
 	if !resp.OK || len(resp.Summary) > 1024 || resp.Result["omitted"] != true || !strings.HasSuffix(resp.Summary, "[more output omitted]") {
 		t.Fatalf("expected explicit bounded summary, got %+v", resp)
 	}
+	resp = runner.Run(context.Background(), tools.Request{Tool: "grep", CallID: "batch", Args: map[string]any{
+		"path": "large", "additional_paths": []string{file}, "pattern": "雪",
+	}})
+	if !resp.OK || len(resp.Summary) > 1024 || resp.Result["omitted"] != true || !strings.Contains(resp.Summary, "[more output omitted]") || !strings.HasSuffix(resp.Summary, "No matches.") {
+		t.Fatalf("expected room for both files, got %+v", resp)
+	}
 	for _, tc := range []struct{ tool, adapter, want string }{
 		{"release", "raise SystemExit(1)", tools.ErrorTypeExec},
 		{"wc", "raise SystemExit(7)", tools.ErrorTypeExec},
@@ -178,9 +190,92 @@ func TestTaskfileOperations(t *testing.T) {
 	}
 }
 
+func TestSingleReadLanes(t *testing.T) {
+	dir := taskWorkspace(t)
+	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("one\nAtlas\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var decisions, bindings atomic.Int32
+	models := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/decision":
+			decisions.Add(1)
+			var input struct {
+				Questions map[string]struct{ Criteria map[string]string }
+			}
+			if err := json.NewDecoder(req.Body).Decode(&input); err != nil {
+				t.Error(err)
+			}
+			for label, description := range input.Questions["lane"].Criteria {
+				if strings.HasPrefix(description, "head:") {
+					fmt.Fprintf(w, `{"status":"selected","pick":%q,"probability":0.95,"margin":0.7}`, label)
+					return
+				}
+			}
+			t.Error("missing head choice")
+		case "/bind":
+			bindings.Add(1)
+			var input struct {
+				Prompt string
+				Tools  []router.ToolSpec
+			}
+			if err := json.NewDecoder(req.Body).Decode(&input); err != nil || len(input.Tools) != 1 || input.Tools[0].Name != "head" || input.Prompt != "first line of notes.txt" {
+				t.Errorf("unexpected binding %+v", input)
+			}
+			fmt.Fprint(w, `{"function_calls":[{"name":"head","arguments":{"path":"notes.txt","lines":1}}]}`)
+		default:
+			t.Error("unexpected endpoint")
+		}
+	}))
+	defer models.Close()
+	cfg, err := parseServeConfig([]string{
+		"-router-mode", "hermes", "-router-taskfile", filepath.Join(dir, "Taskfile.yml"),
+		"-hermes-decision", "http", "-router-decision-endpoint", models.URL + "/decision",
+		"-router-caller-endpoint", models.URL + "/bind",
+	}, func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := buildRouter(cfg.launcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner, err := buildRunner(cfg.launcher, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := backend.NewMemoryBackend()
+	s, err := runtime.StartSession(runtime.Config{SessionID: "s", Backend: db, ModelAdapter: model.MockAdapter{}, ToolRunner: runner, Router: r})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, question := range []string{"/tool head first line of notes.txt", "first line of notes.txt"} {
+		result, err := s.HandleUserTurn(ctx, "main", question)
+		if err != nil || result.Answer != "one" || result.PacketEnvelopeBytes != 0 {
+			t.Fatalf("single read: %+v %v", result, err)
+		}
+	}
+	disabled := false
+	rd, err := r.Route(ctx, router.RouteInput{Question: "/tool head first line of notes.txt", AllowTools: &disabled})
+	if err != nil || rd.Action != router.ActionDecline || decisions.Load() != 1 || bindings.Load() != 2 {
+		t.Fatalf("disabled route %+v, decisions=%d bindings=%d err=%v", rd, decisions.Load(), bindings.Load(), err)
+	}
+	events, err := db.ListEventsBySession(ctx, "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if event.Kind == eventlog.KindPacketSent || event.Kind == eventlog.KindResponseReceived {
+			t.Fatalf("unexpected planner receipt %+v", event)
+		}
+	}
+}
+
 func TestHermesTaskfileTurns(t *testing.T) {
 	for _, tc := range []struct{ tool, question, args, want string }{
 		{"grep", "find Atlas in notes.txt", `{"path":"notes.txt","pattern":"Atlas"}`, "2:Atlas is blue"},
+		{"grep", "find Atlas in notes.txt and log.txt", `{"path":"notes.txt","additional_paths":["log.txt"],"pattern":"Atlas"}`, "\"notes.txt\": 2:Atlas is blue\n\"log.txt\": 1:Atlas started"},
 		{"grep", "find a single space in notes.txt", `{"path":"notes.txt","pattern":" "}`, "2:Atlas is blue"},
 		{"head", "read first 1 line of notes.txt", `{"path":"notes.txt","lines":1}`, "one"},
 		{"tail", "read last 1 line of notes.txt", `{"path":"notes.txt","lines":1}`, "Atlas is blue"},
@@ -197,6 +292,7 @@ func checkTaskTurn(t *testing.T, tool, question, args, want string) {
 	dir := taskWorkspace(t)
 	for name, body := range map[string]string{
 		"notes.txt":   "one\nAtlas is blue\n",
+		"log.txt":     "Atlas started\n",
 		"needle.json": fmt.Sprintf(`{"function_calls":[{"name":%q,"arguments":%s}]}`, tool, args),
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {

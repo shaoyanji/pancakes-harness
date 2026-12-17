@@ -8,6 +8,7 @@ import sys
 
 
 MAX_BYTES = 1024
+OMITTED = b"\n[more output omitted]"
 
 
 def workspace_file(name):
@@ -26,7 +27,7 @@ def command(argv, args):
     # Only fill individual argv slots. Task owns the command and flags.
     expected = {"path"}
     if "{pattern}" in argv:
-        expected.add("pattern")
+        expected.update(("pattern", "additional_paths"))
         pattern = args.get("pattern")
         if not isinstance(pattern, str) or not pattern or "\n" in pattern:
             raise ValueError("expected a nonempty literal pattern")
@@ -42,16 +43,15 @@ def command(argv, args):
     return argv
 
 
-def read_file(argv, path):
+def read_file(argv, path, limit=MAX_BYTES):
     with path.open("rb") as source, subprocess.Popen(
         argv, stdin=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
     ) as proc:
-        output = proc.stdout.read(MAX_BYTES + 1)
-        if len(output) > MAX_BYTES:
+        output = proc.stdout.read(limit + 1)
+        if len(output) > limit:
             proc.kill()
-            marker = b"\n[more output omitted]"
-            prefix = output[:MAX_BYTES - len(marker)]
-            text = prefix.decode("utf-8", errors="ignore") + marker.decode()
+            prefix = output[:limit - len(OMITTED)]
+            text = prefix.decode("utf-8", errors="ignore") + OMITTED.decode()
             return text, True
         status = proc.wait()
     if status == 1 and argv[0] == "grep":
@@ -68,6 +68,30 @@ def read_file(argv, path):
     return text.removesuffix("\n") or "(empty)", False
 
 
+def read_workspace(argv, args):
+    extra = args.get("additional_paths", [])
+    if not isinstance(extra, list) or len(extra) > 7:
+        raise ValueError("expected up to seven additional files")
+    names = [args.get("path"), *extra]
+    paths = [workspace_file(name) for name in names]
+    if not extra:
+        return read_file(argv, paths[0])
+
+    # Validate the whole batch up front and reserve space for every file.
+    labels = [json.dumps(name, ensure_ascii=False) + ": " for name in names]
+    overhead = sum(len(label.encode()) for label in labels) + len(labels) - 1
+    limit = (MAX_BYTES - overhead) // len(paths)
+    if limit < len(OMITTED) + 1:
+        raise ValueError("file names exceed summary budget")
+    sections = []
+    omitted = False
+    for label, path in zip(labels, paths):
+        text, clipped = read_file(argv, path, limit)
+        sections.append(label + text)
+        omitted |= clipped
+    return "\n".join(sections), omitted
+
+
 def main():
     # JSON Schema integers include 1.0 and 1e0. Keep fractions exact until validation.
     request = json.load(sys.stdin, parse_float=Decimal)
@@ -76,7 +100,7 @@ def main():
         if request["tool"] != sys.argv[1] or not isinstance(args, dict):
             raise ValueError("invalid tool request")
         argv = command(sys.argv[1:], args)
-        text, omitted = read_file(argv, workspace_file(args.get("path")))
+        text, omitted = read_workspace(argv, args)
         response = dict(ok=True, result={"omitted": omitted}, summary=text, artifacts=[])
     except (OSError, ValueError, RuntimeError):
         response = dict(ok=False, error={"type": "tool", "message": "Invalid arguments or unreadable workspace file"})

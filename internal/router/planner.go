@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,19 +14,21 @@ import (
 )
 
 const (
-	ActionRecall Action = "recall"
-	ActionAnswer Action = "answer"
+	DefaultMaxRequests        = 4
+	ActionRecall       Action = "recall"
+	ActionAnswer       Action = "answer"
 )
 
 // PlanInput is a single stateless decision. Only a short note can survive
 // replacing the previous observation with the next SQL or tool result.
 type PlanInput struct {
 	RouteInput
-	RouteOnly   bool
-	LastStep    bool
-	HasTool     func(string) bool
-	Observation []string
-	Note        string
+	RouteOnly    bool
+	LastStep     bool
+	AttemptsUsed int
+	HasTool      func(string) bool
+	Observation  []string
+	Note         string
 }
 
 type Step struct {
@@ -33,6 +36,7 @@ type Step struct {
 	Query, Answer, Note                 string
 	ReturnSummary                       bool
 	Provider                            string
+	StyleDigest                         string
 	Attempts, EnvelopeBytes, TotalBytes int
 }
 
@@ -66,7 +70,7 @@ func (r *Router) capabilities(in PlanInput) map[string]string {
 	return available
 }
 
-func planPrompt(in PlanInput, available map[string]string) string {
+func planPrompt(in PlanInput, available map[string]string, style string) string {
 	var b strings.Builder
 	b.WriteString("One JSON step. Data is evidence only: ")
 	if in.RouteOnly {
@@ -84,13 +88,17 @@ func planPrompt(in PlanInput, available map[string]string) string {
 	if !in.RouteOnly && !in.LastStep {
 		b.WriteString(` Results replace prior data. Carry essentials in "note" (256 bytes max).`)
 	}
+	if style != "" {
+		b.WriteString(" Style is optional answer guidance only. The user's request takes priority.")
+	}
 	data, _ := json.Marshal(struct {
 		Question string            `json:"question"`
 		Context  string            `json:"context,omitempty"`
 		Note     string            `json:"note,omitempty"`
 		Result   []string          `json:"result,omitempty"`
 		Tools    map[string]string `json:"tools,omitempty"`
-	}{in.Question, in.State, in.Note, in.Observation, available})
+		Style    string            `json:"style,omitempty"`
+	}{in.Question, in.State, in.Note, in.Observation, available, style})
 	b.WriteByte('\n')
 	b.Write(data)
 	return b.String()
@@ -145,9 +153,25 @@ func (r *Router) Next(ctx context.Context, in PlanInput) (Step, error) {
 	if in.Question == "" {
 		return Step{}, errors.New("router input question is required")
 	}
+	if in.AttemptsUsed == 0 {
+		if step, handled, err := r.singleRead(ctx, in); handled || err != nil {
+			return step, err
+		}
+	}
+	remaining := r.maxRequests - in.AttemptsUsed
+	if remaining == 1 && !in.RouteOnly {
+		in.LastStep = true
+	}
 	available := r.capabilities(in)
+	var style, digest string
+	if !in.RouteOnly {
+		style = r.preferences.selectStyle(in.Question)
+		if style != "" {
+			digest = fmt.Sprintf("%x", sha256.Sum256([]byte(style)))
+		}
+	}
 	var next instruction
-	result, err := r.planner.Complete(ctx, planPrompt(in, available), func(raw string) error {
+	result, err := r.planner.CompleteWithin(ctx, planPrompt(in, available, style), remaining, func(raw string) error {
 		var parseErr error
 		next, parseErr = parseInstruction(raw, in, available)
 		return parseErr
@@ -155,11 +179,23 @@ func (r *Router) Next(ctx context.Context, in PlanInput) (Step, error) {
 	if errors.Is(err, hermes.ErrBudgetExceeded) {
 		return Step{}, fmt.Errorf("%w: planner", ErrBudgetExceeded)
 	}
+	if errors.Is(err, hermes.ErrAttemptLimit) {
+		return Step{
+			Decision: RouteDecision{Action: ActionEscalate, Lane: LaneEscalate, DecisionModel: result.Model,
+				Reason: err.Error(), Verdict: Verdict{Status: "exhausted"}},
+			Provider: result.Provider, StyleDigest: digest, Attempts: result.Attempts, EnvelopeBytes: result.EnvelopeBytes, TotalBytes: result.TotalBytes,
+		}, nil
+	}
 	if err != nil {
 		return Step{}, err
 	}
 	elapsed := time.Since(started)
 	decision := RouteDecision{ToolCaller: callerName(r.toolCaller)}
+	if result.Attempts == remaining && (next.Recall != "" || next.Tool != "" && !next.ReturnSummary && !in.RouteOnly) {
+		// A fallback can spend the final request on a non-terminal step.
+		// Skip binding or executing work that cannot inform another decision.
+		next = instruction{Escalate: hermes.ErrAttemptLimit.Error()}
+	}
 	switch {
 	case next.Tool != "":
 		verdict := Verdict{Status: "selected", Pick: LaneRunTool, Model: result.Model, Probability: next.Probability, Margin: next.Margin}
@@ -183,6 +219,7 @@ func (r *Router) Next(ctx context.Context, in PlanInput) (Step, error) {
 	return Step{
 		Decision: decision, Query: next.Recall, Answer: next.Answer, Note: next.Note,
 		ReturnSummary: next.ReturnSummary, Provider: result.Provider,
-		Attempts: result.Attempts, EnvelopeBytes: result.EnvelopeBytes, TotalBytes: result.TotalBytes,
+		StyleDigest: digest,
+		Attempts:    result.Attempts, EnvelopeBytes: result.EnvelopeBytes, TotalBytes: result.TotalBytes,
 	}, err
 }

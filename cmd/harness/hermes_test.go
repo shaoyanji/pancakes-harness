@@ -22,6 +22,22 @@ func TestHermesLauncher(t *testing.T) {
 	commands := write("commands.json", `{"host_name":{"path":"hostname-adapter","args":["--json"]}}`)
 	args := []string{"-router-mode", "hermes", "-router-tools", schema, "-router-commands", commands, "-router-needle-engine", "needle3", "-router-needle-weights", "weights"}
 	emptyEnv := func(string) string { return "" }
+	for _, bad := range [][]string{
+		{"-hermes-decision", "unknown"},
+		{"-hermes-decision", "http"},
+		{"-hermes-max-requests", "0"},
+		{"-router-preferences", write("bad.md", "- [style:] invalid")},
+	} {
+		if _, err := parseServeConfig(append(args, bad...), emptyEnv); err == nil {
+			t.Fatalf("accepted %v", bad)
+		}
+	}
+	style := write("user.md", "- [style:*] Be brief.")
+	design := write("design.md", "- [style:form] Label controls.")
+	custom, err := parseServeConfig(append(args, "-router-preferences", style, "-router-preferences", design, "-hermes-max-requests", "2"), emptyEnv)
+	if err != nil || len(custom.launcher.preferences) != 2 || custom.launcher.hermesMaxRequests != 2 {
+		t.Fatalf("Hermes settings lost: %v", err)
+	}
 	cfg, _, err := parseConfig(append(args, "hostname"), strings.NewReader(""), emptyEnv)
 	if err != nil || cfg.hermesPaid || cfg.modelTimeout != 90*time.Second {
 		t.Fatalf("unexpected one-shot defaults: paid=%t timeout=%v err=%v", cfg.hermesPaid, cfg.modelTimeout, err)

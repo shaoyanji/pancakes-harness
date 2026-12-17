@@ -67,6 +67,8 @@ const (
 	envRouterTaskfile         = "HARNESS_ROUTER_TASKFILE"
 	envRouterCommands         = "HARNESS_ROUTER_COMMANDS"
 	envHermesPaid             = "HARNESS_HERMES_ALLOW_PAID"
+	envHermesDecision         = "HARNESS_HERMES_DECISION"
+	envHermesMaxRequests      = "HARNESS_HERMES_MAX_REQUESTS"
 	envRouterTools            = "HARNESS_ROUTER_TOOLS"
 	envRouterDecisionEndpoint = "HARNESS_ROUTER_DECISION_ENDPOINT"
 	envRouterCallerEndpoint   = "HARNESS_ROUTER_CALLER_ENDPOINT"
@@ -128,6 +130,9 @@ type launcherConfig struct {
 	routerTaskfile         string
 	routerCommands         string
 	hermesPaid             bool
+	hermesDecision         string
+	hermesMaxRequests      int
+	preferences            router.Preferences
 	routerMode             string
 	routerTools            string
 	routerDecisionEndpoint string
@@ -472,6 +477,11 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 	routerTaskfile := strings.TrimSpace(getenv(envRouterTaskfile))
 	routerCommands := strings.TrimSpace(getenv(envRouterCommands))
 	hermesPaid := parseBoolOrDefault(getenv(envHermesPaid), false)
+	hermesDecision := strings.TrimSpace(getenv(envHermesDecision))
+	hermesMaxRequests, err := parseIntOrDefault(getenv(envHermesMaxRequests), router.DefaultMaxRequests)
+	if err != nil {
+		return parsedFlags{}, fmt.Errorf("%s must be a positive integer", envHermesMaxRequests)
+	}
 	routerDecisionEndpoint := routerDecisionEndpointDefault
 	routerCallerEndpoint := routerCallerEndpointDefault
 	routerJevBin := routerJevBinDefault
@@ -521,6 +531,10 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 	fs.StringVar(&routerTaskfile, "router-taskfile", routerTaskfile, "Go Task file exporting cactus: tools")
 	fs.StringVar(&routerCommands, "router-commands", routerCommands, "local JSON tool command map for Hermes turns")
 	fs.BoolVar(&hermesPaid, "hermes-allow-paid", hermesPaid, "enable metered Sail and HiAPI fallback")
+	fs.StringVar(&hermesDecision, "hermes-decision", hermesDecision, "single read selection: local|jev|http")
+	fs.IntVar(&hermesMaxRequests, "hermes-max-requests", hermesMaxRequests, "Hermes provider attempts per turn including retries")
+	var preferences router.Preferences
+	fs.Func("router-preferences", "load tagged style bullets from Markdown (repeatable)", preferences.Load)
 	fs.StringVar(&routerMode, "router-mode", routerModeDefault, "router unit mode: off|local|jev|http|hermes")
 	fs.StringVar(&routerTools, "router-tools", routerToolsDefault, "tool catalog JSON path for router unit")
 	fs.StringVar(&routerDecisionEndpoint, "router-decision-endpoint", routerDecisionEndpointDefault, "HTTP decision model endpoint")
@@ -563,8 +577,14 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 	if routerTaskfile != "" && (routerMode != "hermes" || routerCommands != "" || routerTools != "") {
 		return parsedFlags{}, errors.New("router-taskfile requires router-mode=hermes and replaces router-tools and router-commands")
 	}
-	if routerMode == "http" && strings.TrimSpace(routerDecisionEndpoint) == "" {
-		return parsedFlags{}, errors.New("router decision endpoint is required when router-mode=http")
+	if routerMode == "hermes" && hermesDecision != "" && hermesDecision != "local" && hermesDecision != "jev" && hermesDecision != "http" {
+		return parsedFlags{}, errors.New("hermes-decision must be local, jev or http")
+	}
+	if hermesMaxRequests < 1 {
+		return parsedFlags{}, errors.New("hermes-max-requests must be positive")
+	}
+	if (routerMode == "http" || routerMode == "hermes" && hermesDecision == "http") && strings.TrimSpace(routerDecisionEndpoint) == "" {
+		return parsedFlags{}, errors.New("router decision endpoint is required for HTTP decisions")
 	}
 	if routerMode == "hermes" && strings.TrimSpace(getenv(envModelTimeout)) == "" {
 		// Leave enough time for several sequential decisions and failover.
@@ -651,6 +671,9 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 			routerTaskfile:         routerTaskfile,
 			routerCommands:         routerCommands,
 			hermesPaid:             hermesPaid,
+			hermesDecision:         hermesDecision,
+			hermesMaxRequests:      hermesMaxRequests,
+			preferences:            preferences,
 			routerTools:            strings.TrimSpace(routerTools),
 			routerDecisionEndpoint: strings.TrimSpace(routerDecisionEndpoint),
 			routerCallerEndpoint:   strings.TrimSpace(routerCallerEndpoint),
@@ -937,11 +960,16 @@ func buildRouter(cfg launcherConfig) (*router.Router, error) {
 
 	var planner *hermes.Client
 	var decision router.DecisionModel
-	switch cfg.routerMode {
-	case "hermes":
+	decisionMode := cfg.routerMode
+	if cfg.routerMode == "hermes" {
 		planner = hermes.New(cfg.hermesPaid)
-	case "local":
-		decision = router.RuleDecisionModel{}
+		decisionMode = cfg.hermesDecision
+	}
+	switch decisionMode {
+	case "", "local":
+		if planner == nil {
+			decision = router.RuleDecisionModel{}
+		}
 	case "jev":
 		bin := cfg.routerJevBin
 		if bin == "" {
@@ -967,6 +995,8 @@ func buildRouter(cfg launcherConfig) (*router.Router, error) {
 		ToolCaller:    caller,
 		DecisionModel: decision,
 		Planner:       planner,
+		MaxRequests:   cfg.hermesMaxRequests,
+		Preferences:   cfg.preferences,
 		Policy: router.Policy{
 			MinProbability: cfg.routerMinProb,
 			MinMargin:      cfg.routerMinMargin,
@@ -1077,6 +1107,12 @@ One-shot flags:
         router mode: off|local|jev|http|hermes
   -hermes-allow-paid
         enable metered Sail and HiAPI fallback
+  -hermes-decision string
+        single read selection: local (explicit /tool only), jev or http
+  -hermes-max-requests int
+        maximum Hermes attempts including retries (default 4)
+  -router-preferences string
+        Markdown file with tagged style rules (repeatable)
   -router-taskfile string
         Go Task file exporting cactus: tools (Hermes)
   -router-tools string
@@ -1143,6 +1179,12 @@ Flags:
         router unit: off|local|jev|http|hermes
   -hermes-allow-paid
         enable metered Sail and HiAPI fallback
+  -hermes-decision string
+        single read selection: local (explicit /tool only), jev or http
+  -hermes-max-requests int
+        maximum Hermes attempts including retries (default 4)
+  -router-preferences string
+        Markdown file with tagged style rules (repeatable)
   -router-taskfile string
         Go Task file exporting cactus: tools (Hermes)
   -router-tools string
@@ -1178,6 +1220,10 @@ Flags:
         decision backend: local|jev|http|hermes (default local)
   -hermes-allow-paid
         enable metered Sail and HiAPI fallback
+  -hermes-decision string
+        single read selection: local (explicit /tool only), jev or http
+  -hermes-max-requests int
+        maximum Hermes attempts including retries (default 4)
   -router-taskfile string
         Go Task file exporting cactus: tools (Hermes)
   -router-tools string

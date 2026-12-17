@@ -153,6 +153,80 @@ func TestHermesSQLChain(t *testing.T) {
 	t.Logf("1000 unrelated turns, planner HTTP envelopes %v bytes", sizes)
 }
 
+func TestHermesTurnSharesRequestLimitAcrossStepsAndFallbacks(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			http.Error(w, "busy", 429)
+		case 2:
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"{\"recall\":\"Atlas\"}"}}]}`)
+		case 3:
+			var input struct{ Messages []struct{ Content string } }
+			if err := json.NewDecoder(req.Body).Decode(&input); err != nil || len(input.Messages) != 1 || !strings.Contains(input.Messages[0].Content, "Atlas is blue") || strings.Contains(input.Messages[0].Content, `"recall"`) {
+				t.Errorf("expected final decision with evidence: %+v", input)
+			}
+			http.Error(w, "busy", 429)
+		default:
+			t.Error("exceeded attempt limit")
+		}
+	}))
+	defer upstream.Close()
+	db := backend.NewMemoryBackend()
+	ctx := context.Background()
+	if err := db.AppendEvent(ctx, eventlog.Event{ID: "fact", SessionID: "s", BranchID: "main", Kind: eventlog.KindTurnUser, TS: time.Now(), Meta: map[string]any{"text": "Atlas is blue"}}); err != nil {
+		t.Fatal(err)
+	}
+	route := router.New(router.Config{Planner: hermes.NewForTest(upstream.URL, upstream.URL), MaxRequests: 3})
+	s, err := New(Config{Backend: db, Router: route, ModelAdapter: model.MockAdapter{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/turn", strings.NewReader(`{"session_id":"s","text":"Atlas color?"}`)))
+	if rec.Code != 200 || calls.Load() != 3 || !strings.Contains(rec.Body.String(), "Hermes request limit reached") {
+		t.Fatalf("%d attempts, %d %s", calls.Load(), rec.Code, rec.Body)
+	}
+	events, err := db.ListEventsBySession(ctx, "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attempts []int
+	responses := 0
+	for _, e := range events {
+		switch e.Kind {
+		case eventlog.KindPacketSent:
+			attempts = append(attempts, e.Meta["attempts"].(int))
+		case eventlog.KindResponseReceived:
+			responses++
+		}
+	}
+	if !slices.Equal(attempts, []int{2, 1}) || responses != 1 {
+		t.Fatalf("attempt receipts %v, successful responses %d", attempts, responses)
+	}
+}
+
+func TestHermesStopsWhenDifferentLookupsReturnSameEvidence(t *testing.T) {
+	db := backend.NewMemoryBackend()
+	err := db.AppendEvent(context.Background(), eventlog.Event{
+		ID: "fact", SessionID: "s", BranchID: "main", Kind: eventlog.KindTurnUser, TS: time.Now(),
+		Meta: map[string]any{"text": "Atlas is cobalt"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := plannerServer(t, db,
+		exchange{"Atlas", "", `{"recall":"Atlas"}`},
+		exchange{"Atlas is cobalt", "", `{"recall":"cobalt"}`},
+		exchange{"Atlas is cobalt", `"recall"`, `{"answer":"cobalt"}`},
+	)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/turn", strings.NewReader(`{"session_id":"s","text":"Atlas color?"}`)))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "cobalt") {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+}
+
 func TestHermesExecutionBoundaries(t *testing.T) {
 	for _, tt := range []struct {
 		name, path, body, want string

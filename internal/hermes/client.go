@@ -22,6 +22,7 @@ import (
 const maxResponseBytes = 128 << 10
 
 var ErrBudgetExceeded = errors.New("hermes request exceeds 14336-byte envelope budget")
+var ErrAttemptLimit = errors.New("Hermes request limit reached")
 
 type Result struct {
 	Content, Model, Provider string
@@ -49,15 +50,24 @@ func New(allowPaid bool) *Client {
 	return &Client{providers: fallbackProviders(), allowPaid: allowPaid}
 }
 
-// NewForTest uses one keyless endpoint, e.g. httptest.Server.URL + "/v1".
-func NewForTest(baseURL string) *Client {
-	return &Client{providers: []provider{{name: "apisfreellm", model: "free-ai", baseURL: strings.TrimRight(baseURL, "/")}}}
+// NewForTest uses keyless fixture endpoints in the supplied fallback order.
+func NewForTest(baseURLs ...string) *Client {
+	client := &Client{}
+	for _, baseURL := range baseURLs {
+		client.providers = append(client.providers, provider{name: "apisfreellm", model: "free-ai", baseURL: strings.TrimRight(baseURL, "/")})
+	}
+	return client
 }
 
 // Complete tries eligible providers in order. Only a nonempty response accepted
 // by validate is returned. Provider bodies and validation errors can include
 // private data, so failures are reported without their underlying text.
 func (c *Client) Complete(ctx context.Context, prompt string, validate func(string) error) (Result, error) {
+	return c.CompleteWithin(ctx, prompt, len(c.providers), validate)
+}
+
+// CompleteWithin charges the caller's budget only for actual provider attempts.
+func (c *Client) CompleteWithin(ctx context.Context, prompt string, limit int, validate func(string) error) (Result, error) {
 	var result Result
 	if len(prompt) > assembler.MaxEnvelopeBytes {
 		return result, ErrBudgetExceeded
@@ -72,6 +82,9 @@ func (c *Client) Complete(ctx context.Context, prompt string, validate func(stri
 	for _, p := range c.providers {
 		if err := ctx.Err(); err != nil {
 			return result, err
+		}
+		if result.Attempts >= limit {
+			return result, ErrAttemptLimit
 		}
 		if p.paid && !c.allowPaid {
 			continue
@@ -111,6 +124,9 @@ func (c *Client) Complete(ctx context.Context, prompt string, validate func(stri
 	}
 	if overBudget && result.Attempts == 0 {
 		return result, ErrBudgetExceeded
+	}
+	if result.Attempts >= limit {
+		return result, ErrAttemptLimit
 	}
 	return result, errors.New("hermes fallback chain exhausted")
 }

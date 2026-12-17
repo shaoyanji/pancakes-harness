@@ -34,10 +34,11 @@ func (s *Session) runPlan(ctx context.Context, user eventlog.Event, external str
 	out := TurnResult{SessionID: s.id, BranchID: branch, SelectionExplanation: &egress.Explanation{}}
 	inputs := []egress.Selected{{ID: user.ID, Kind: user.Kind, Text: in.Question, Include: true, Class: egress.ClassPassthrough, Reason: egress.ReasonRecentTurn}}
 	seen := make(map[string]bool)
+	evidence := make(map[string]bool)
 	var index *recall.Index
 
 	for n := 1; n <= s.maxReasoningTurns; n++ {
-		in.LastStep = n == s.maxReasoningTurns
+		in.LastStep = in.LastStep || n == s.maxReasoningTurns
 		started := time.Now()
 		step, err := s.router.Next(ctx, in)
 		s.observeLatency("router_latency_ms", time.Since(started))
@@ -62,6 +63,7 @@ func (s *Session) runPlan(ctx context.Context, user eventlog.Event, external str
 		}
 
 		rd := &step.Decision
+		in.AttemptsUsed += step.Attempts
 		if key := operationKey(step); key != "" {
 			if seen[key] {
 				rd.Action, rd.Reason = router.ActionEscalate, "repeated lookup stopped"
@@ -71,11 +73,13 @@ func (s *Session) runPlan(ctx context.Context, user eventlog.Event, external str
 
 		out.RouteDecision = rd
 		out.PacketEnvelopeBytes = step.EnvelopeBytes
-		s.observeEnvelopeBytes(step.EnvelopeBytes)
+		if step.Attempts > 0 {
+			s.observeEnvelopeBytes(step.EnvelopeBytes)
+		}
 		if err := s.recordStep(ctx, branch, n, step, inputs); err != nil {
 			return out, err
 		}
-		if tracker != nil {
+		if tracker != nil && step.Attempts > 0 {
 			tracker.RecordTurn(ctx, step.TotalBytes/4, 0, s.appendAuditEvent)
 		}
 		out.Selected = inputs
@@ -128,12 +132,22 @@ func (s *Session) runPlan(ctx context.Context, user eventlog.Event, external str
 				return out, err
 			}
 			if result.Kind == eventlog.KindToolFailure {
+				if step.Attempts == 0 {
+					out.Decision, out.Answer = "decline", call.Tool+" failed: "+readMetaString(result.Meta, "error_type")
+					return out, nil
+				}
 				in.Observation = []string{call.Tool + " failed: " + readMetaString(result.Meta, "error_type")}
+				in.LastStep = true
 				continue
 			}
 			summary := strings.TrimSpace(readMetaString(result.Meta, "summary"))
 			if summary == "" || len(summary) > maxObservationBytes {
+				if step.Attempts == 0 {
+					out.Decision, out.Answer = "escalate", call.Tool+" returned no compact summary"
+					return out, nil
+				}
 				in.Observation = []string{call.Tool + " completed; no compact summary available"}
+				in.LastStep = true
 				continue
 			}
 			if step.ReturnSummary {
@@ -146,6 +160,15 @@ func (s *Session) runPlan(ctx context.Context, user eventlog.Event, external str
 		default:
 			out.Decision, out.Answer = string(rd.Action), rd.Reason
 			return out, nil
+		}
+		// Different queries can produce the same facts. Once a lookup adds
+		// nothing, reserve the next decision for an answer or escalation.
+		in.LastStep = true
+		for _, item := range inputs[1:] {
+			if !evidence[item.Text] {
+				evidence[item.Text] = true
+				in.LastStep = false
+			}
 		}
 	}
 	return out, ErrMaxReasoningTurns
@@ -205,16 +228,26 @@ func (s *Session) planEvent(ctx context.Context, branch, kind string, refs []str
 }
 
 func (s *Session) recordStep(ctx context.Context, branch string, n int, step router.Step, items []egress.Selected) error {
+	if step.Attempts == 0 {
+		return s.recordRoute(ctx, branch, step.Decision, map[string]any{"step": n, "hermes_attempts": 0})
+	}
 	refs := make([]string, len(items))
 	for i, item := range items {
 		refs[i] = item.ID
 	}
-	if err := s.planEvent(ctx, branch, eventlog.KindPacketSent, refs, map[string]any{
+	meta := map[string]any{
 		"adapter": "hermes", "step": n, "envelope_bytes": strconv.Itoa(step.EnvelopeBytes),
 		"provider": step.Provider, "model": step.Decision.DecisionModel, "attempts": step.Attempts,
 		"total_envelope_bytes": step.TotalBytes,
-	}); err != nil {
+	}
+	if step.StyleDigest != "" {
+		meta["style_sha256"] = step.StyleDigest
+	}
+	if err := s.planEvent(ctx, branch, eventlog.KindPacketSent, refs, meta); err != nil {
 		return err
+	}
+	if step.Decision.Verdict.Status == "exhausted" {
+		return s.recordRoute(ctx, branch, step.Decision, map[string]any{"step": n})
 	}
 	if err := s.planEvent(ctx, branch, eventlog.KindResponseReceived, nil, map[string]any{
 		"adapter": "hermes", "decision": string(step.Decision.Action),

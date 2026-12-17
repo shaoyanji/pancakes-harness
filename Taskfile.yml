@@ -105,9 +105,9 @@ tasks:
 
   # The JSON summary is the tool contract. Only cactus: tasks are exported.
   cactus:grep:
-    desc: Find literal text in a workspace file with line numbers
+    desc: Find literal text with line numbers in up to 8 workspace files
     summary: >-
-      {"read_only":true,"parameters":{"type":"object","properties":{"path":{"type":"string"},"pattern":{"type":"string"}},"required":["path","pattern"],"additionalProperties":false}}
+      {"read_only":true,"parameters":{"type":"object","properties":{"path":{"type":"string"},"additional_paths":{"type":"array","items":{"type":"string"},"maxItems":7},"pattern":{"type":"string"}},"required":["path","pattern"],"additionalProperties":false}}
     cmds:
       - python3 -I scripts/cactus_tool.py grep -n -F -e '{pattern}'
 

@@ -94,8 +94,15 @@ The router unit is a first-class, standalone component that owns all **decision-
 
 #### Hermes planner
 
-With `-router-mode hermes`, `Router.Next` uses the ordered Hermes provider snapshot
-to choose a single JSON action before tool binding. Every attempt measures its
+With `-router-mode hermes`, `Router.Next` first checks for an explicit
+`/tool <read-only name> <task>` at turn entry. Optionally Jev or an HTTP
+classifier can select a read with a confident verdict from descriptions alone
+for questions up to 1,024 bytes without external context. Both paths use
+`Router.Bind`, apply the execution gates and return a compact result directly.
+The `router.decision` receipt has `hermes_attempts: 0` for these reads.
+
+Other requests use the ordered Hermes provider snapshot to choose a single
+JSON action before tool binding. Every attempt measures its
 HTTP/1.1 request line, headers and encoded body against 14,336 bytes. The client
 skips oversized requests and rejects a step when no eligible request fits.
 Completions request at most 512 tokens. The per-attempt deadline is 12 seconds,
@@ -119,13 +126,26 @@ with 60 seconds per decision and the enclosing turn deadline taking precedence.
   stay local and the planner receives a status message.
 - Repeated normalized queries or identical bound calls produce `escalate`.
   Each step replaces the previous evidence and can retain a note up to 256 bytes.
-  The last of four default steps offers only `answer` and `escalate`.
+  Empty or repeated evidence and failed tools leave only `answer` and `escalate`
+  for the next decision. The same applies on the final reasoning step or
+  final Hermes attempt. Both limits default to four. Retries consume attempts,
+  skipped providers do not. A fallback that uses the last attempt on a
+  nonterminal action causes escalation before any further work.
+
+In reasoning requests, optional `style` contains whole guidance lines selected
+from explicitly configured Markdown files in argument and line order.
+`- [style:word] guidance` matches a case-insensitive word (letters and digits)
+in the current question. `*` matches every question. Each line must contain
+1–256 bytes of guidance. Skip rules that would exceed 256 bytes total including
+newlines. Packet receipts store `style_sha256` when guidance was selected.
 
 Each successful decision records `packet.sent` with input references, step,
 provider, model, attempts, winning `envelope_bytes` and `total_envelope_bytes`
 across attempts. It also records `response.received` and `router.decision` with
 the action. The latter includes the step, recall query and `return_summary` flag.
-The API reports the last winning envelope size.
+Exhausting the attempt budget records the last attempted envelope and an
+`exhausted` route status without a successful response event. The API reports
+the last attempted envelope size.
 
 #### Go Task binding
 
@@ -135,7 +155,10 @@ JSON `summary` supplies `parameters` and `read_only` (default false). Task names
 and descriptions come from the listing. Execution invokes
 `task --silent --taskfile <path> cactus:<name>` with the normal JSON request on
 stdin. The supplied tasks bind arguments as data and limit summaries to 1,024
-bytes with an explicit omission marker. Taskfiles are trusted local configuration.
+bytes with an explicit omission marker. For `grep`, the optional
+`additional_paths` array adds up to seven files to the required `path`.
+The adapter validates every file before searching and divides the summary
+budget across labelled files. Taskfiles are trusted local configuration.
 
 #### Spine Durability and Egress Isolation
 
@@ -196,6 +219,9 @@ Runs the router unit **without constructing a backend or main inference model ad
 | `-router-taskfile` | `HARNESS_ROUTER_TASKFILE` | `""` | Discover and run local `cactus:` tasks in Hermes mode. Mutually exclusive with `-router-tools` and `-router-commands`. |
 | `-router-commands` | `HARNESS_ROUTER_COMMANDS` | `""` | Hermes execution map from tool names to local paths and fixed arguments |
 | `-hermes-allow-paid` | `HARNESS_HERMES_ALLOW_PAID` | `false` | Enable Sail and HiAPI fallback with configured credentials |
+| `-hermes-decision` | `HARNESS_HERMES_DECISION` | `local` | Explicit reads locally, optional `jev` or `http` for natural language |
+| `-hermes-max-requests` | `HARNESS_HERMES_MAX_REQUESTS` | `4` | Total Hermes provider attempts per turn including fallback |
+| `-router-preferences` | — | disabled | Repeatable path to tagged Markdown guidance for Hermes reasoning |
 | `-router-tools` | `HARNESS_ROUTER_TOOLS` | `""` | Path to JSON tool catalog |
 | `-router-decision-endpoint` | `HARNESS_ROUTER_DECISION_ENDPOINT` | `""` | HTTP endpoint for `DecisionModel` (`http` mode) |
 | `-router-caller-endpoint` | `HARNESS_ROUTER_CALLER_ENDPOINT` | `""` | HTTP endpoint for `ToolCaller` (including Hermes binding) |
