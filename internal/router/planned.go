@@ -67,7 +67,8 @@ func (r *Router) Bind(ctx context.Context, question, tool string, verdict Verdic
 		return decline("catalog_validation", fmt.Sprintf("planned %q, caller proposed %q", spec.Name, call.Tool))
 	}
 	for _, arg := range requiredArgs(spec) {
-		if strings.TrimSpace(call.Args[arg]) == "" {
+		// Literal arguments such as grep patterns can consist entirely of whitespace.
+		if call.Args[arg] == "" {
 			return decline("catalog_validation", fmt.Sprintf("%s: %s.%s", ErrMissingArg, spec.Name, arg))
 		}
 	}

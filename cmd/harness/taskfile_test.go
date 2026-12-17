@@ -176,6 +176,7 @@ func TestTaskfileOperations(t *testing.T) {
 func TestHermesTaskfileTurns(t *testing.T) {
 	for _, tc := range []struct{ tool, question, args, want string }{
 		{"grep", "find Atlas in notes.txt", `{"path":"notes.txt","pattern":"Atlas"}`, "2:Atlas is blue"},
+		{"grep", "find a single space in notes.txt", `{"path":"notes.txt","pattern":" "}`, "2:Atlas is blue"},
 		{"head", "read first 1 line of notes.txt", `{"path":"notes.txt","lines":1}`, "one"},
 		{"tail", "read last 1 line of notes.txt", `{"path":"notes.txt","lines":1}`, "Atlas is blue"},
 		{"wc", "count lines in notes.txt", `{"path":"notes.txt"}`, "2"},
