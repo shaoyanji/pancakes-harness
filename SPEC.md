@@ -97,7 +97,8 @@ The router unit is a first-class, standalone component that owns all **decision-
 With `-router-mode hermes`, `Router.Next` first checks for an explicit
 `/tool <read-only name> <task>` at turn entry. Optionally Jev or an HTTP
 classifier can select a read with a confident verdict from descriptions alone
-for questions up to 1,024 bytes without external context. Both paths use
+for questions up to 1,024 bytes without external context. Classifier failures
+fall back to Hermes while the turn context is active. Both paths use
 `Router.Bind`, apply the execution gates and return a compact result directly.
 The `router.decision` receipt has `hermes_attempts: 0` for these reads.
 

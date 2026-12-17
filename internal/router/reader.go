@@ -53,7 +53,9 @@ func (r *Router) singleRead(ctx context.Context, in PlanInput) (Step, bool, erro
 			Instructions: "Pick a read only if its raw result fully answers the request and all inputs are given. Otherwise pick c0.",
 		})
 		if err != nil {
-			return Step{}, false, err
+			// An unavailable classifier only disables the shortcut. Preserve
+			// cancellation of the enclosing turn, including its deadline.
+			return Step{}, false, ctx.Err()
 		}
 		tool = tools[v.Pick]
 		if tool == "" || !r.confident(v) || v.Probability > 1 || v.Margin > v.Probability {

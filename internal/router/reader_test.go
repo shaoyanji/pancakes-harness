@@ -106,11 +106,13 @@ func TestUncertainReadUsesReasoningWithSelectedStyle(t *testing.T) {
 	}))
 	defer upstream.Close()
 	caller := &recordingCaller{ToolCaller: StaticToolCaller{}}
-	for _, model := range []FixedDecisionModel{
-		{Label: "c0", Probability: 1, Margin: 1},
-		{Label: "c1", Probability: 0.2, Margin: 0.1},
-		{Label: "c1", Review: true, Probability: 1, Margin: 1},
-		{Label: "c9", Probability: 1, Margin: 1},
+	for _, model := range []DecisionModel{
+		FixedDecisionModel{Label: "c0", Probability: 1, Margin: 1},
+		FixedDecisionModel{Label: "c1", Probability: 0.2, Margin: 0.1},
+		FixedDecisionModel{Label: "c1", Review: true, Probability: 1, Margin: 1},
+		FixedDecisionModel{Label: "c9", Probability: 1, Margin: 1},
+		JevDecisionModel{}, // Optional jev-decide binary missing.
+		HTTPDecisionModel{Endpoint: "://invalid"},
 	} {
 		r := New(Config{Planner: hermes.NewForTest(upstream.URL), Preferences: prefs, DecisionModel: model, ToolCaller: caller,
 			Catalog: Catalog{Tools: []ToolSpec{{Name: "read", ReadOnly: true}}}})
