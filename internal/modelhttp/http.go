@@ -59,7 +59,9 @@ func measure(req *http.Request, base http.RoundTripper) (assembler.Measurement, 
 			if user := proxy.User; user != nil {
 				password, _ := user.Password()
 				auth := base64.StdEncoding.EncodeToString([]byte(user.Username() + ":" + password))
-				probe.Header.Set("Proxy-Authorization", "Basic "+auth)
+				// net/http writes proxy URL credentials as an extra header,
+				// alongside any values already supplied by the caller.
+				probe.Header.Add("Proxy-Authorization", "Basic "+auth)
 			}
 		}
 	}

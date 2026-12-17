@@ -66,10 +66,13 @@ func TestProxyEnvelope(t *testing.T) {
 			t.Fatalf("unexpected proxy selection for %s", target)
 		}
 	}
-	call := func(padding int) (int, error) {
+	call := func(padding int, explicitAuth bool) (int, error) {
 		req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(`{"text":"`+strings.Repeat("x", padding)+`"}`))
 		if err != nil {
 			t.Fatal(err)
+		}
+		if explicitAuth {
+			req.Header.Set("Proxy-Authorization", "fixture")
 		}
 		m, err := Measure(req)
 		if err != nil {
@@ -81,15 +84,18 @@ func TestProxyEnvelope(t *testing.T) {
 		}
 		return m.EnvelopeBytes, err
 	}
-	size, err := call(11000)
-	if err != nil || int(received.Load()) != size {
-		t.Fatalf("proxy received %d, measured %d, err %v", received.Load(), size, err)
-	}
-	padding := 11000 + assembler.MaxEnvelopeBytes - size
-	if _, err := call(padding); err != nil || received.Load() != assembler.MaxEnvelopeBytes {
-		t.Fatalf("exact limit: %d, %v", received.Load(), err)
-	}
-	if _, err := call(padding + 1); !errors.Is(err, ErrBudgetExceeded) || calls.Load() != 2 {
-		t.Fatalf("over limit: %d calls, %v", calls.Load(), err)
+	for _, explicitAuth := range []bool{false, true} {
+		before := calls.Load()
+		size, err := call(11000, explicitAuth)
+		if err != nil || int(received.Load()) != size {
+			t.Fatalf("explicit auth %t: proxy received %d, measured %d, err %v", explicitAuth, received.Load(), size, err)
+		}
+		padding := 11000 + assembler.MaxEnvelopeBytes - size
+		if _, err := call(padding, explicitAuth); err != nil || received.Load() != assembler.MaxEnvelopeBytes {
+			t.Fatalf("exact limit: %d, %v", received.Load(), err)
+		}
+		if _, err := call(padding+1, explicitAuth); !errors.Is(err, ErrBudgetExceeded) || calls.Load() != before+2 {
+			t.Fatalf("over limit: %d calls, %v", calls.Load(), err)
+		}
 	}
 }
