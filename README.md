@@ -95,7 +95,7 @@ A sufficient tool summary can end a turn immediately. By default a turn has
 four reasoning steps and four total Hermes attempts, including retries.
 Set `-hermes-max-requests` to change the attempt limit. The last remaining
 step or attempt is for an answer or escalation. Repeating an operation stops
-the turn. A lookup that adds no evidence leaves one final decision.
+the turn. A recall that adds no new facts leaves one final decision.
 
 The planner follows the [20 Hermes fallbacks](internal/hermes/providers.go)
 pinned from `shaoyanji/nixconfig` at `f97efe0`. Set `ORCAROUTER_API_KEY` or

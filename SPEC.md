@@ -126,8 +126,9 @@ with 60 seconds per decision and the enclosing turn deadline taking precedence.
   stay local and the planner receives a status message.
 - Repeated normalized queries or identical bound calls produce `escalate`.
   Each step replaces the previous evidence and can retain a note up to 256 bytes.
-  Empty or repeated evidence and failed tools leave only `answer` and `escalate`
-  for the next decision. The same applies on the final reasoning step or
+  Calls with different arguments can return equal summaries. A recall with
+  no new facts or a failed tool leaves only `answer` and `escalate` for the
+  next decision. The same applies on the final reasoning step or
   final Hermes attempt. Both limits default to four. Retries consume attempts,
   skipped providers do not. A fallback that uses the last attempt on a
   nonterminal action causes escalation before any further work.

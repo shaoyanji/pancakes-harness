@@ -34,7 +34,7 @@ func (s *Session) runPlan(ctx context.Context, user eventlog.Event, external str
 	out := TurnResult{SessionID: s.id, BranchID: branch, SelectionExplanation: &egress.Explanation{}}
 	inputs := []egress.Selected{{ID: user.ID, Kind: user.Kind, Text: in.Question, Include: true, Class: egress.ClassPassthrough, Reason: egress.ReasonRecentTurn}}
 	seen := make(map[string]bool)
-	evidence := make(map[string]bool)
+	recalled := make(map[string]bool)
 	var index *recall.Index
 
 	for n := 1; n <= s.maxReasoningTurns; n++ {
@@ -104,7 +104,14 @@ func (s *Session) runPlan(ctx context.Context, user eventlog.Event, external str
 			if err != nil {
 				return out, err
 			}
+			// A new query may return only previously seen facts. For tools,
+			// operationKey already distinguishes calls by their bound arguments.
+			in.LastStep = true
 			for _, fact := range facts {
+				if !recalled[fact.Text] {
+					recalled[fact.Text] = true
+					in.LastStep = false
+				}
 				// External lines live only in the temporary index. Reference a
 				// durable digest of the selected line without storing the input.
 				if line, ok := strings.CutPrefix(fact.ID, user.ID+".context."); ok {
@@ -160,15 +167,6 @@ func (s *Session) runPlan(ctx context.Context, user eventlog.Event, external str
 		default:
 			out.Decision, out.Answer = string(rd.Action), rd.Reason
 			return out, nil
-		}
-		// Different queries can produce the same facts. Once a lookup adds
-		// nothing, reserve the next decision for an answer or escalation.
-		in.LastStep = true
-		for _, item := range inputs[1:] {
-			if !evidence[item.Text] {
-				evidence[item.Text] = true
-				in.LastStep = false
-			}
 		}
 	}
 	return out, ErrMaxReasoningTurns

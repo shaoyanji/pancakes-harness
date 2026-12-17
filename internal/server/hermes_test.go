@@ -206,6 +206,34 @@ func TestHermesTurnSharesRequestLimitAcrossStepsAndFallbacks(t *testing.T) {
 	}
 }
 
+// The fixture returns "fern" for every machine. Distinct targets still
+// require separate checks even when their reported hostnames coincide.
+type machineCaller struct{}
+
+func (machineCaller) Name() string { return "machine" }
+
+func (machineCaller) Propose(_ context.Context, task string, _ router.Catalog) (router.ProposedCall, bool, error) {
+	return router.ProposedCall{Tool: "host_name", Args: map[string]string{"machine": task}}, true, nil
+}
+
+func TestHermesEqualSummariesForDistinctTargets(t *testing.T) {
+	db := backend.NewMemoryBackend()
+	lookup := func(machine string) string {
+		return strings.Replace(hostStep, "what is this machines hostname", machine, 1)
+	}
+	h := plannerWithCaller(t, db, machineCaller{},
+		exchange{"host_name", "", lookup("alpha")},
+		exchange{"host_name: fern", "", lookup("beta")},
+		exchange{`"tools"`, "", lookup("gamma")},
+		exchange{"host_name: fern", `"tools"`, `{"answer":"all fern"}`},
+	)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/turn", strings.NewReader(`{"session_id":"s","text":"Check hostnames for alpha, beta and gamma"}`)))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "all fern") {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+}
+
 func TestHermesStopsWhenDifferentLookupsReturnSameEvidence(t *testing.T) {
 	db := backend.NewMemoryBackend()
 	err := db.AppendEvent(context.Background(), eventlog.Event{
