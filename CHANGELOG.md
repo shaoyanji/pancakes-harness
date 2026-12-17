@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## Unreleased
+
+- Added opt-in Hermes planning with 20 ordered provider fallbacks, bounded SQLite recall, tagged Markdown preferences and per-turn attempt limits.
+- Separated read selection, tool argument binding and multi-step reasoning. Explicit read-only requests skip the planner.
+- Added Go Task catalogs for file reads and 12 workspace tmux operations, including bounded capture, reruns and optional Bagua desktop notifications.
+- Enforced the 14,336-byte HTTP limit on encoded model requests and added local JSON-RPC inference over Unix sockets with a configurable packet budget.
+- Preserved failed planner receipts on timeouts and aligned consult receipts with the items sent after compaction.
+
 ## v0.4.0
 
 Release date: 2026-12-06

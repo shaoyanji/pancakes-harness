@@ -2,41 +2,31 @@
 
 ![pancakes-harness: four circuit-etched layers feeding a single speaker](https://res.cloudinary.com/de1eajx01/image/upload/f_auto,q_auto,w_1200/assets/repos/pancakes-harness)
 
-pancakes-harness is a local-first context and egress kernel. It reconstructs local consult context, shapes a bounded model-facing artifact, persists a replayable consult record for every resolved consult, and exposes a thin ingress API. It is intentionally not the full agent execution/control plane.
+**pancakes-harness** keeps agent history in a local event graph and builds a
+small, stateless request for each model call. A direct file read can finish
+without a planner request. For multi-step work, Hermes can retrieve a few
+facts from SQLite, run a named tool, then answer or escalate.
 
-The public promise is:
+The default router is off. When enabled, the router can use separate models
+for decisions, tool arguments and reasoning. Each outbound HTTP model
+request fits in **14,336 bytes**, including headers. Local JSON-RPC has its
+own configurable packet limit.
 
-**typed ingress → deterministic consult identity → replayable consult record → stable serializers**
+- [Run a local grep](#run-a-local-grep) with a recorded tool call and no API key.
+- [Configure Hermes](#hermes-planner-with-local-sql-recall), [choose a model for each lane](#choose-the-model-for-each-lane) and [track provider requests](HARNESS.md#choosing-a-route).
+- [Run workspace jobs in tmux](#workspace-tmux-jobs) with Bagua pane labels and optional Linux notifications.
+- [Inspect the HTTP API](SPEC.md#http-endpoints-harness-serve) and [replay a consult](#what-a-consult-leaves-behind).
 
-This repository provides a thin core that:
-
-- persists session/branch/consult state locally
-- routes requests through an **inference-independent router unit** (`internal/router`) with pluggable decision models and tool-call models
-- rebuilds context from local state
-- assembles small model packets with a 14,336-byte HTTP cap and a separate local RPC limit
-- exposes a small [local HTTP API](SPEC.md#http-endpoints-harness-serve) for routing, turns, consults, branch forks, session replay, memory consolidation, health, and metrics
-
-Release line: `v0.4.0` (see [`SPEC.md`](SPEC.md) for the authoritative reconciled specification).
-
-This repository does not provide the full agent policy layer (approvals, sandbox policy, orchestration strategy, cluster scheduler, or UI).
-
-## What This Is
-
-- Context broker for local agents/users.
-- Model egress gateway with deterministic packet assembly and budget enforcement.
-- Replayable local event graph with branch support.
-- Swappable backend/model/tool boundaries.
-
-## What This Is Not
-
-- Full autonomous agent policy/control plane.
-- Transcript-forwarding layer that ships full conversation history by default.
-- Distributed scheduler or fleet coordinator.
-- Heavy observability stack.
+The current release line is `v0.4.0`. See the [changelog](CHANGELOG.md#unreleased)
+for changes since that release and the [specification](SPEC.md) for the
+execution contract. The host application owns approvals, sandboxing and
+orchestration.
 
 ## What a Consult Leaves Behind
 
-Every resolved `/v1/agent-call` leaves a **durable consult event** on the local event spine. A consult event is summary-grade, not an artifact dump. It captures:
+Each resolved `/v1/agent-call` records a **consult event** in local history.
+The harness also records unresolved calls when it can identify the branch.
+Each event includes
 
 - session/branch identity and normalized fingerprint
 - consult event schema version and agent-call contract version
@@ -46,20 +36,9 @@ Every resolved `/v1/agent-call` leaves a **durable consult event** on the local 
 - compact selector explanation for inclusion, exclusion, and budget-pressure signals
 - consult manifest serializer version when a manifest exists
 
-The response artifact (the immediate answer) answers the caller. The consult event is the receipt — the first-class replayable object. Session replay returns the recorded consult summaries for review without re-executing the full step.
-
-Consult manifest generation remains deterministic and stable, but it is a renderer-grade artifact derived from the same normalized boundary that produces the durable consult event.
-
-In `v0.2.3`, unresolved consults are durably recorded when the request has a stable branch identity. A branchless unresolved request such as missing `scope` remains response-local for now so the event spine does not fabricate branch identity or relax core event invariants.
-
-In `v0.2.4`, resolved consults also expose explainable egress selection. Each consult manifest and replayable consult event can now show:
-
-- which selected items entered the packet and why
-- a bounded excluded-item sample and why those items stayed out
-- dominant inclusion and exclusion reasons for the consult
-- whether budget pressure mattered before the final packet was sent
-
-The reason taxonomy stays compact and deterministic. This is explainable egress selection, not a retrieval framework.
+To inspect these records after a call in the `demo` session, send
+`GET /v1/session/demo/replay` to the same server or run `:replay` in the
+demo CLI. Replay reads the stored summaries without calling a model again.
 
 ## Architectural Invariants
 
@@ -74,11 +53,33 @@ The reason taxonomy stays compact and deterministic. This is explainable egress 
 
 ## Quick Start
 
-### 1) Mock (one-shot)
+From the repository root, enter `nix develop` for Go, Python 3, Go Task,
+the shell utilities and tmux. The first two examples run locally.
+
+### Mock inference
 
 ```bash
 CGO_ENABLED=0 go run ./cmd/harness -model-mode mock "hello harness"
 ```
+
+### Run a local grep
+
+This example replays the tool caller's JSON and runs the real Go Task
+adapter. The explicit `/tool` selects a read locally. The fixture supplies
+the arguments for that exact question.
+
+```bash
+caller=$(mktemp)
+printf '%s\n' '{"function_calls":[{"name":"grep","arguments":{"path":"go.mod","pattern":"module"}}]}' > "$caller"
+go run ./cmd/harness -model-mode mock -router-mode hermes \
+  -router-taskfile Taskfile.yml -router-replay "$caller" \
+  "/tool grep find module in go.mod"
+rm -f "$caller"
+```
+
+Expect `answer: 1:module pancakes-harness` and `envelope_bytes: 0`.
+For new questions, replace `-router-replay` with a [tool caller](#go-task-tools).
+An HTTP caller spends a request even when the planner is skipped.
 
 ### Local JSON-RPC inference
 
@@ -189,7 +190,7 @@ the catalog, then restart the server.
 
 #### Workspace tmux jobs
 
-Use `-router-taskfile Taskfile.tmux.yml` in the server example above to add
+Use `-router-taskfile Taskfile.tmux.yml` in the [Go Task server example](#go-task-tools) to add
 tmux to the file tools. Add `-router-allow-write` to let Hermes start or
 control jobs. The two reads also work with direct requests such as
 `/tool tmux_list show workspace jobs` and `/tool tmux_capture last 10 lines of %0`.
@@ -209,6 +210,8 @@ inspection (☲). The status bar shows the detach shortcut (☷) when it fits.
 These labels live outside the captured text. Start a fresh workspace
 server to pick up the theme.
 
+##### Linux desktop notifications
+
 For Linux desktop notifications, run `export PANCAKES_TMUX_NOTIFY=1` in
 your desktop session before starting the harness and the first workspace
 job. The tmux server reads this setting at startup. If it is already
@@ -218,9 +221,11 @@ Each job exit, including a rerun, sends the job name, session, pane ID and
 exit status. A jade ☰ icon marks normal success and a coral ☶ icon marks
 critical failure. Your desktop notification service controls the framing.
 For matching Dunst frames, append the application rules from
-`scripts/pancakes-bagua.conf` to your `dunstrc` and reload Dunst.
+[the Bagua configuration](scripts/pancakes-bagua.conf) to your `dunstrc` and reload Dunst.
 The hook runs in the background with a three-second timeout. Pane output
 stays in tmux until requested through capture.
+
+##### Workspace commands
 
 | Tool | Arguments |
 |---|---|
@@ -234,8 +239,12 @@ stays in tmux until requested through capture.
 | `tmux_rename` | Session or window `target` and new `name`. |
 | `tmux_close` | Pane, window or session `target`. Closing the last session stops the workspace server. |
 
-Try a job without model credentials. Use the IDs returned by the first
-command in place of the example `$0` (session), `@0` (window) and `%0` (pane).
+Try a job without model credentials. The first response lists the session,
+window and pane IDs, for example `$0 @0 %0`. Substitute your returned IDs in
+the next two calls. Check the first line of the capture summary for the
+job result. An `ok: true` response means the capture succeeded. If the
+status is `running` or `status pending`, repeat the capture before closing
+the session.
 
 ```bash
 printf '%s' '{"tool":"tmux_new_session","call_id":"start","args":{"name":"checks","job":"vet"}}' | task -s -t Taskfile.tmux.yml cactus:tmux_new_session
@@ -275,7 +284,7 @@ selected schema and subtask. An HTTP caller can fill the same role through
 Writable tools also require `-router-allow-write`. Use `harness route -router-mode hermes`
 with a question to inspect a single decision without executing it.
 
-### 2) Ollama + memory backend (one-shot)
+### Ollama + memory backend (one-shot)
 
 Start Ollama and pull a model:
 
@@ -297,7 +306,7 @@ CGO_ENABLED=0 go run ./cmd/harness \
   "hello harness"
 ```
 
-### 2b) Local fast sidecar (no API key)
+### Local fast sidecar (no API key)
 
 The ingress sidecar runs a 2-bit Needle 3 extraction locally and gates it with
 laya. Install the model once, then serve:
@@ -311,7 +320,7 @@ HARNESS_BIN=$(nix build .#harness --no-link --print-out-paths)/bin/harness \
 `HARNESS_PREPROCESS=needle` is the env form of `-preprocess needle`. Details and
 measured behaviour: `HARNESS.md` §9.
 
-### 3) Ollama + xs backend (one-shot)
+### Ollama + xs backend (one-shot)
 
 ```bash
 CGO_ENABLED=0 go run ./cmd/harness \
@@ -325,7 +334,7 @@ CGO_ENABLED=0 go run ./cmd/harness \
   "hello harness"
 ```
 
-### 4) Serve mode
+### Serve mode
 
 ```bash
 CGO_ENABLED=0 go run ./cmd/harness serve \
@@ -337,7 +346,7 @@ CGO_ENABLED=0 go run ./cmd/harness serve \
   -port 8080
 ```
 
-### 5) Nix
+### Nix
 
 The flake defines the canonical Go toolchain for this project.
 Use `nix develop` for a consistent development environment.

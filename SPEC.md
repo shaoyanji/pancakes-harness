@@ -177,6 +177,21 @@ spaces when they fit. On overflow the adapter marks any removal of trailing
 spaces before dropping and marking older output as needed. A failed job can be
 inspected and rerun until the pane is closed.
 
+The first line of a capture is the pane ID and a status. `running` means
+the terminal is live. `status pending` means tmux has observed the terminal
+close but has yet to report an exit code or signal. During a bounded wait,
+a second pending observation starts one background no-op on the tmux
+server to prompt collection of exited children. The deadline still applies.
+A final result is `exited=N` or, when tmux exposes the signal, `signal=N`.
+The tool's `ok` flag describes the capture operation.
+
+Bagua captions use tmux pane borders and the status bar, outside the text
+returned by `tmux_capture`. The server reads `PANCAKES_TMUX_NOTIFY=1` at
+startup to enable the `pane-died` hook for named jobs. Each exit, including
+a rerun, sends the job, session, pane ID and exit status to libnotify.
+The background notifier has a three-second timeout. Notification failure
+does not change the pane result.
+
 #### Spine Durability and Egress Isolation
 
 - When the router runs inside a runtime turn, the kernel appends a durable `router.decision` event (`eventlog.KindRouterDecision`) to the local event spine.

@@ -1,21 +1,46 @@
-# pancakes-harness v0.4.0 — AI Harness Guide
+# pancakes-harness operator guide
 
-This document describes the v0.4.0 harness with self-healing, context compaction, three-layer memory, dreaming, self-auditing, and two-tier preprocessing.
+## Architecture overview
 
-## Architecture Overview
-
-The harness is a **local-first context and egress kernel**. It reconstructs local consult context, shapes bounded model-facing artifacts under a strict 14,336-byte HTTP envelope, persists replayable consult records, and exposes a thin HTTP ingress API. It is intentionally not a full agent control plane.
+The harness reconstructs context from a local event graph, selects evidence
+for each model call and records consults for replay. Start with the
+[local walkthrough](README.md#quick-start) or see the
+[router configuration](SPEC.md#router-configuration-flags--environment-variables)
+for flags and environment variables.
 
 ### Core Invariants (preserved from v0.2.x)
 - Local-first state as source of truth
-- Hard 14,336-byte packet budget (never exceeded)
+- HTTP model requests have a 14,336-byte ceiling including the request line, headers and encoded body
+- Local JSON-RPC over a Unix socket defaults to 65,536 bytes for the selected packet in `params`, configurable with `-rpc-packet-bytes`
 - Deterministic packet assembly from the local event spine
 - Fully replayable consult events
 - Pointer-based branching
 - Explainable egress selection
 - Thin kernel design
 
-### New v0.3.0 Features
+### Choosing a route
+
+With `-router-mode hermes`, match the work to the smallest set of calls
+that can answer the question.
+
+| Request | Path | What consumes provider quota |
+|---|---|---|
+| Explicit read such as `/tool head first line of go.mod` | The local selector picks one read-only task. The caller binds its arguments. | Only a remote tool caller spends a request. |
+| Natural-language question answerable by one read | An optional Jev or HTTP classifier can select a read. An uncertain or failed classification falls through to Hermes. | Count classifier and caller requests separately from planner attempts. |
+| Question requiring history or multiple steps | Hermes requests a bounded SQLite lookup or a tool, then sees the latest observation and an optional short note. | Each attempted Hermes request counts, including fallback. Local SQL and Go Task execution spend none. |
+
+The default planner allowance is four steps and four provider attempts per
+turn. `-hermes-max-requests` controls the attempt limit. The final step or
+attempt is reserved for answering or escalating. A repeated lookup stops
+the loop. A lookup with no new evidence leaves one final decision.
+
+For cost analysis, inspect `router.decision` and `packet.sent` on the local
+event spine. A direct read records `hermes_attempts: 0`. For a planner
+decision, `total_envelope_bytes` includes retries. The response's
+`envelope_bytes` reports the last envelope. See the
+[planner contract](SPEC.md#hermes-planner) for failure receipts.
+
+### v0.3.0 features
 
 | Feature | Package | Description |
 |---------|---------|-------------|
@@ -70,7 +95,7 @@ The memory architecture has three layers:
 ### Compaction Rules
 Triggered on budget pressure or every N turns:
 - Score messages by recency + relevance heuristic
-- Trim lowest-value messages while keeping the hard 14,336-byte cap
+- Trim lower-priority context to fit the selected transport budget
 - Store the compacted view as a new event type (`context.compact`)
 
 ### `memory.Fork` Method
@@ -106,7 +131,19 @@ The dream daemon runs after ≥24h of inactivity and ≥5 completed sessions (co
 
 ---
 
-## 4. Opinionated Tooling Layer (Opt-In)
+## 4. Tool execution
+
+### External Go Task catalog
+
+Use `-router-taskfile Taskfile.yml` with Hermes and a configured tool caller
+for `grep`, `head`, `tail` and `wc`. Batch up to eight files under one
+`grep` pattern to share a 1,024-byte result. The
+[tmux catalog](README.md#workspace-tmux-jobs) adds detached jobs. A single
+`tmux_capture` can wait up to five seconds and return the status and output
+together. Starting and controlling jobs requires `-router-allow-write`.
+Set `allow_tools` to `true` on agent calls that should execute tools.
+
+### Built-in tooling layer
 
 Tools are NOT enabled by default. When configured via `/v1/agent-call`, the egress path enforces:
 
@@ -146,19 +183,16 @@ After every turn, a lightweight self-audit determines whether to continue or ter
 
 ## 6. API Endpoints
 
-### Existing (unchanged signatures)
+
 | Route | Method | Description |
 |-------|--------|-------------|
+| `/v1/route` | POST | Inspect a decision without running tools or main inference |
 | `/v1/turn` | POST | Execute a user turn |
 | `/v1/agent-call` | POST | Execute an agent call with preflight validation |
 | `/v1/branch/fork` | POST | Fork a branch |
 | `/v1/session/{id}/replay` | GET | Replay a session |
 | `/healthz` | GET | Health check |
 | `/metrics` | GET | Metrics snapshot |
-
-### New
-| Route | Method | Description |
-|-------|--------|-------------|
 | `/v1/dream` | POST | Trigger or check dream daemon status |
 
 #### `/v1/dream` Request
@@ -751,13 +785,12 @@ New v0.3.0 flags:
 
 ---
 
-## 11. Backward Compatibility
+## 11. Runtime dependencies
 
-- All existing benchmarks, demo-cli replay/fork commands, and tests pass unchanged
-- New features are fully covered by the event spine (replays work perfectly)
-- No increase in binary size or runtime dependencies beyond what's already in the Nix flake
-- Existing HTTP API endpoints maintain identical signatures and behavior
-- Existing sessions and replays are 100% backward compatible
+Routing defaults to `off`. Hermes recall uses Python 3 with SQLite. The
+Go Task catalogs require `task` and the utilities used by each adapter.
+The Nix development shell includes tmux and, on Linux, `notify-send` and
+GNU `timeout`. Desktop notifications require a running notification service.
 
 ---
 
