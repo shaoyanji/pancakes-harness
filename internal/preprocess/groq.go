@@ -16,12 +16,14 @@ import (
 	"net/http"
 	"os"
 	"time"
+
+	"pancakes-harness/internal/modelhttp"
 )
 
 const (
-	groqEndpoint  = "https://api.groq.com/openai/v1/chat/completions"
-	defaultModel  = "openai/gpt-oss-20b"
-	defaultTemp   = 0.1 // low temperature for extraction consistency
+	groqEndpoint = "https://api.groq.com/openai/v1/chat/completions"
+	defaultModel = "openai/gpt-oss-20b"
+	defaultTemp  = 0.1 // low temperature for extraction consistency
 )
 
 // GroqConfig configures the Groq fast model adapter.
@@ -98,7 +100,7 @@ func (g *GroqAdapter) Call(ctx context.Context, prompt, text string) ([]byte, er
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+g.cfg.APIKey)
 
-	resp, err := g.client.Do(req)
+	resp, err := modelhttp.Do(g.client, req)
 	if err != nil {
 		return nil, fmt.Errorf("groq: request failed: %w", err)
 	}

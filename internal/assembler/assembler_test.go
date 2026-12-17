@@ -36,6 +36,35 @@ func TestAssembleEnforces14336ByteEnvelope(t *testing.T) {
 	}
 }
 
+func TestRPCPacketLimitExcludesHTTPFraming(t *testing.T) {
+	req := Request{
+		Headers: []Header{{Name: "X-Test", Value: strings.Repeat("h", MaxEnvelopeBytes)}},
+		Body:    PacketBody{WorkingSet: []WorkingItem{{Text: strings.Repeat("界", 5000)}}},
+	}
+	if _, err := Assemble(req); !errors.Is(err, ErrPacketRejectedBudget) {
+		t.Fatalf("HTTP accepted oversized packet: %v", err)
+	}
+	packet, err := (Budget{RPCPacketBytes: 20000}).Assemble(req)
+	if err != nil || packet.Stage != 0 || len(packet.BodyJSON) <= MaxEnvelopeBytes {
+		t.Fatalf("RPC measurement %+v, error %v", packet.Measurement, err)
+	}
+	size := len(packet.BodyJSON)
+	budget := Budget{RPCPacketBytes: size}
+	exact, err := budget.Assemble(req)
+	if err != nil || exact.Measurement != (Measurement{BodyBudgetBytes: size, BodyBytes: size, EnvelopeBytes: size}) {
+		t.Fatalf("exact fit: %+v, error %v", exact.Measurement, err)
+	}
+	budget.RPCPacketBytes--
+	if _, err := budget.Assemble(req); !errors.Is(err, ErrPacketRejectedBudget) {
+		t.Fatalf("over limit: %v", err)
+	}
+	req.Body.WorkingSet[0].SummaryRef = "summary://one"
+	compacted, err := budget.Assemble(req)
+	if err != nil || compacted.Stage != 3 || compacted.Body.WorkingSet[0].Text != "" {
+		t.Fatalf("expected summary compaction, stage %d, error %v", compacted.Stage, err)
+	}
+}
+
 func TestLargeBlobTextNeverShippedByDefault(t *testing.T) {
 	t.Parallel()
 

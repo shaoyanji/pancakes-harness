@@ -1,0 +1,103 @@
+version: "3"
+
+includes:
+  workspace:
+    taskfile: ./Taskfile.yml
+    flatten: true
+
+tasks:
+  tmux:attach:
+    desc: Attach to this workspace's tmux server
+    interactive: true
+    cmds:
+      - python3 -I scripts/tmux_tool.py attach
+
+  tmux:demo:
+    desc: Run the interactive local harness demo
+    interactive: true
+    cmds:
+      - go run ./cmd/demo-cli
+
+  cactus:tmux_list:
+    desc: List workspace tmux sessions, windows, panes and exit status
+    summary: >-
+      {"read_only":true,"parameters":{"type":"object","properties":{"offset":{"type":"integer","minimum":0,"default":0}},"required":[],"additionalProperties":false}}
+    cmds:
+      - python3 -I scripts/tmux_tool.py tmux_list
+
+  cactus:tmux_capture:
+    desc: Read recent pane output and status, optionally wait for exit
+    summary: >-
+      {"read_only":true,"parameters":{"type":"object","properties":{"pane":{"type":"string","pattern":"^[%][0-9]+$"},"lines":{"type":"integer","minimum":1,"maximum":100,"default":20},"wait_seconds":{"type":"integer","minimum":0,"maximum":5,"default":0}},"required":["pane"],"additionalProperties":false}}
+    cmds:
+      - python3 -I scripts/tmux_tool.py tmux_capture
+
+  cactus:tmux_new_session:
+    desc: Start a named session running test, vet, check, build or demo
+    summary: >-
+      {"read_only":false,"parameters":{"type":"object","properties":{"name":{"type":"string","pattern":"^[A-Za-z0-9_][A-Za-z0-9_-]{0,31}$"},"job":{"type":"string","enum":["test","vet","check","build","demo"]}},"required":["name","job"],"additionalProperties":false}}
+    cmds:
+      - python3 -I scripts/tmux_tool.py tmux_new_session
+
+  cactus:tmux_new_window:
+    desc: Start test, vet, check, build or demo in a new session window
+    summary: >-
+      {"read_only":false,"parameters":{"type":"object","properties":{"session":{"type":"string","pattern":"^[$][0-9]+$"},"job":{"type":"string","enum":["test","vet","check","build","demo"]}},"required":["session","job"],"additionalProperties":false}}
+    cmds:
+      - python3 -I scripts/tmux_tool.py tmux_new_window
+
+  cactus:tmux_split:
+    desc: Start test, vet, check, build or demo beside or below a pane
+    summary: >-
+      {"read_only":false,"parameters":{"type":"object","properties":{"pane":{"type":"string","pattern":"^[%][0-9]+$"},"job":{"type":"string","enum":["test","vet","check","build","demo"]},"direction":{"type":"string","enum":["right","down"]}},"required":["pane","job","direction"],"additionalProperties":false}}
+    cmds:
+      - python3 -I scripts/tmux_tool.py tmux_split
+
+  cactus:tmux_rerun:
+    desc: Rerun an exited pane's original job
+    summary: >-
+      {"read_only":false,"parameters":{"type":"object","properties":{"pane":{"type":"string","pattern":"^[%][0-9]+$"}},"required":["pane"],"additionalProperties":false}}
+    cmds:
+      - python3 -I scripts/tmux_tool.py tmux_rerun
+
+  cactus:tmux_send:
+    desc: Send literal text to a pane, optionally press Enter
+    summary: >-
+      {"read_only":false,"parameters":{"type":"object","properties":{"pane":{"type":"string","pattern":"^[%][0-9]+$"},"text":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[^\\u0000-\\u001f\\u007f]+$"},"enter":{"type":"boolean","default":false}},"required":["pane","text"],"additionalProperties":false}}
+    cmds:
+      - python3 -I scripts/tmux_tool.py tmux_send
+
+  cactus:tmux_interrupt:
+    desc: Interrupt the foreground pane job
+    summary: >-
+      {"read_only":false,"parameters":{"type":"object","properties":{"pane":{"type":"string","pattern":"^[%][0-9]+$"}},"required":["pane"],"additionalProperties":false}}
+    cmds:
+      - python3 -I scripts/tmux_tool.py tmux_interrupt
+
+  cactus:tmux_select:
+    desc: Focus a pane and its window
+    summary: >-
+      {"read_only":false,"parameters":{"type":"object","properties":{"pane":{"type":"string","pattern":"^[%][0-9]+$"}},"required":["pane"],"additionalProperties":false}}
+    cmds:
+      - python3 -I scripts/tmux_tool.py tmux_select
+
+  cactus:tmux_resize:
+    desc: Resize a pane by a number of cells
+    summary: >-
+      {"read_only":false,"parameters":{"type":"object","properties":{"pane":{"type":"string","pattern":"^[%][0-9]+$"},"direction":{"type":"string","enum":["left","right","up","down"]},"cells":{"type":"integer","minimum":1,"maximum":50}},"required":["pane","direction","cells"],"additionalProperties":false}}
+    cmds:
+      - python3 -I scripts/tmux_tool.py tmux_resize
+
+  cactus:tmux_rename:
+    desc: Rename a session or window
+    summary: >-
+      {"read_only":false,"parameters":{"type":"object","properties":{"target":{"type":"string","pattern":"^[$@][0-9]+$"},"name":{"type":"string","pattern":"^[A-Za-z0-9_][A-Za-z0-9_-]{0,31}$"}},"required":["target","name"],"additionalProperties":false}}
+    cmds:
+      - python3 -I scripts/tmux_tool.py tmux_rename
+
+  cactus:tmux_close:
+    desc: Close a pane, window or session by ID
+    summary: >-
+      {"read_only":false,"parameters":{"type":"object","properties":{"target":{"type":"string","pattern":"^[$@%][0-9]+$"}},"required":["target"],"additionalProperties":false}}
+    cmds:
+      - python3 -I scripts/tmux_tool.py tmux_close

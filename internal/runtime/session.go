@@ -209,6 +209,10 @@ func (s *Session) handleUserTurn(ctx context.Context, branchID, text, externalCo
 		auditTracker = audit.NewTracker(s.auditConfig, consultID, s.id, branchID)
 	}
 
+	if s.router.Planning() {
+		return s.runPlan(ctx, userEvent, externalContext, auditTracker)
+	}
+
 	// Run the inference-independent router unit before packet assembly or inference.
 	var routeDec *router.RouteDecision
 	if s.router != nil {
@@ -233,28 +237,7 @@ func (s *Session) handleUserTurn(ctx context.Context, branchID, text, externalCo
 		}
 		routeDec = &rd
 
-		meta := map[string]any{
-			"action":         string(rd.Action),
-			"lane":           rd.Lane,
-			"tool_caller":    rd.ToolCaller,
-			"decision_model": rd.DecisionModel,
-			"probability":    rd.Verdict.Probability,
-			"margin":         rd.Verdict.Margin,
-			"status":         rd.Verdict.Status,
-			"reason":         rd.Reason,
-		}
-		if rd.ToolCall != nil {
-			meta["tool"] = rd.ToolCall.Tool
-		}
-		routeEvt := eventlog.Event{
-			ID:        s.nextEventID("router.decision"),
-			SessionID: s.id,
-			TS:        time.Now().UTC(),
-			Kind:      eventlog.KindRouterDecision,
-			BranchID:  branchID,
-			Meta:      meta,
-		}
-		if err := s.backendAppendEvent(ctx, routeEvt); err != nil {
+		if err := s.recordRoute(ctx, branchID, rd, nil); err != nil {
 			return TurnResult{}, err
 		}
 
@@ -270,14 +253,10 @@ func (s *Session) handleUserTurn(ctx context.Context, branchID, text, externalCo
 			}, nil
 		case router.ActionExecuteTool:
 			if rd.ToolCall != nil && s.toolRunner != nil && s.toolRunner.HasTool(rd.ToolCall.Tool) {
-				argsAny := make(map[string]any, len(rd.ToolCall.Args))
-				for k, v := range rd.ToolCall.Args {
-					argsAny[k] = v
-				}
 				if err := s.executeToolCalls(ctx, branchID, []model.ToolCall{{
 					Tool:   rd.ToolCall.Tool,
 					CallID: s.nextEventID("router.tool"),
-					Args:   argsAny,
+					Args:   rd.ToolCall.Arguments(),
 				}}); err != nil {
 					return TurnResult{}, err
 				}
@@ -299,12 +278,12 @@ func (s *Session) handleUserTurn(ctx context.Context, branchID, text, externalCo
 		lastSelected = append(lastSelected[:0], selected...)
 		lastExplanation = explanation
 		s.observeEnvelopeBytes(packet.Measurement.EnvelopeBytes)
-		s.observeBodyBytes(len(packet.BodyJSON))
+		s.observeBodyBytes(packet.Measurement.BodyBytes)
 		s.incCompactionStage(packet.Stage)
 
 		// Report budget pressure to compaction scheduler
 		if s.scheduler != nil {
-			budgetRatio := float64(packet.Measurement.EnvelopeBytes) / float64(assembler.MaxEnvelopeBytes)
+			budgetRatio := float64(packet.Measurement.EnvelopeBytes) / float64(model.BudgetFor(s.modelAdapter).Limit())
 			s.scheduler.RecordBudgetPressure(budgetRatio)
 		}
 
@@ -324,6 +303,8 @@ func (s *Session) handleUserTurn(ctx context.Context, branchID, text, externalCo
 			Meta: map[string]any{
 				"compact_stage":           strconv.Itoa(packet.Stage),
 				"envelope_bytes":          strconv.Itoa(packet.Measurement.EnvelopeBytes),
+				"adapter":                 s.modelAdapter.Name(),
+				"byte_budget":             model.BudgetFor(s.modelAdapter).Limit(),
 				"external_context_status": packet.ExternalContextStatus,
 				"external_context_bytes":  strconv.Itoa(packet.ExternalContextBytes),
 			},
@@ -569,7 +550,7 @@ func (s *Session) assembleForBranch(ctx context.Context, branchID, externalConte
 		}
 	}
 
-	selected, explanation := egress.SelectWithExplanation(candidates)
+	selected := egress.Select(candidates)
 	working := make([]assembler.WorkingItem, 0, len(selected))
 	for _, sel := range selected {
 		if !sel.Include {
@@ -586,7 +567,8 @@ func (s *Session) assembleForBranch(ctx context.Context, branchID, externalConte
 		working = append(working, item)
 	}
 
-	packet, assembleErr := assembler.Assemble(assembler.Request{
+	budget := model.BudgetFor(s.modelAdapter)
+	packet, assembleErr := budget.Assemble(assembler.Request{
 		Method:  "POST",
 		Path:    "/v1/responses",
 		Headers: append([]assembler.Header(nil), s.modelHeaders...),
@@ -598,6 +580,9 @@ func (s *Session) assembleForBranch(ctx context.Context, branchID, externalConte
 		},
 	})
 	if assembleErr != nil {
+		if !errors.Is(assembleErr, assembler.ErrPacketRejectedBudget) {
+			return assembler.Result{}, nil, egress.Explanation{}, assembleErr
+		}
 		rej := eventlog.Event{
 			ID:        s.nextEventID("packet.rejected"),
 			SessionID: s.id,
@@ -612,6 +597,25 @@ func (s *Session) assembleForBranch(ctx context.Context, branchID, externalConte
 		_ = s.backendAppendEvent(ctx, rej)
 		return assembler.Result{}, nil, egress.Explanation{}, ErrPacketBudgetRejected
 	}
+	// The adapter's byte limit can remove turns or replace their text with
+	// references. Derive both receipt fields from what survived assembly.
+	sent := make(map[string]assembler.WorkingItem, len(packet.Body.WorkingSet))
+	for _, item := range packet.Body.WorkingSet {
+		sent[item.ID] = item
+	}
+	for i := range selected {
+		sel := &selected[i]
+		if !sel.Include {
+			continue
+		}
+		item, ok := sent[sel.ID]
+		if !ok {
+			sel.Include = false
+			sel.Reason = egress.ReasonBudgetFit
+		}
+		sel.Text, sel.SummaryRef, sel.BlobRef = item.Text, item.SummaryRef, item.BlobRef
+	}
+	explanation := egress.Explain(selected)
 	explanation.BudgetPressure = packet.Stage > 0 || packet.ExternalContextStatus == "dropped_budget"
 	s.observeSelectionExplanation(explanation)
 
@@ -624,6 +628,8 @@ func (s *Session) assembleForBranch(ctx context.Context, branchID, externalConte
 		Meta: map[string]any{
 			"compact_stage":           strconv.Itoa(packet.Stage),
 			"envelope_bytes":          strconv.Itoa(packet.Measurement.EnvelopeBytes),
+			"adapter":                 s.modelAdapter.Name(),
+			"byte_budget":             budget.Limit(),
 			"external_context_status": packet.ExternalContextStatus,
 			"external_context_bytes":  strconv.Itoa(packet.ExternalContextBytes),
 		},
@@ -638,53 +644,88 @@ func (s *Session) assembleForBranch(ctx context.Context, branchID, externalConte
 	return packet, append([]egress.Selected(nil), selected...), *cloned, nil
 }
 
+func (s *Session) recordRoute(ctx context.Context, branchID string, rd router.RouteDecision, extra map[string]any) error {
+	meta := map[string]any{
+		"action":         string(rd.Action),
+		"lane":           rd.Lane,
+		"tool_caller":    rd.ToolCaller,
+		"decision_model": rd.DecisionModel,
+		"probability":    rd.Verdict.Probability,
+		"margin":         rd.Verdict.Margin,
+		"status":         rd.Verdict.Status,
+		"reason":         rd.Reason,
+	}
+	if rd.ToolCall != nil {
+		meta["tool"] = rd.ToolCall.Tool
+	}
+	for key, value := range extra {
+		meta[key] = value
+	}
+	routeEvt := eventlog.Event{
+		ID:        s.nextEventID("router.decision"),
+		SessionID: s.id,
+		TS:        time.Now().UTC(),
+		Kind:      eventlog.KindRouterDecision,
+		BranchID:  branchID,
+		Meta:      meta,
+	}
+	return s.backendAppendEvent(ctx, routeEvt)
+}
+
 func (s *Session) executeToolCalls(ctx context.Context, branchID string, calls []model.ToolCall) error {
 	if s.toolRunner == nil {
 		return ErrNoToolRunnerConfigured
 	}
 
 	for _, tc := range calls {
-		callID := tc.CallID
-		if callID == "" {
-			callID = s.nextEventID("tool.call")
-		}
-		req := tools.Request{
-			Tool:      tc.Tool,
-			CallID:    callID,
-			Args:      tc.Args,
-			TimeoutMS: 15000,
-		}
-
-		treq := tools.ToolRequestEvent(s.nextEventID("tool.request"), s.id, branchID, time.Now().UTC(), req)
-		if err := s.backendAppendEvent(ctx, treq); err != nil {
-			return err
-		}
-
-		toolStarted := time.Now()
-		resp := s.toolRunner.Run(ctx, req)
-		s.observeLatency("tool_call_ms", time.Since(toolStarted))
-		if resp.OK {
-			rawResult, marshalErr := json.Marshal(resp.Result)
-			if marshalErr != nil {
-				rawResult = []byte("{}")
-			}
-			blobRef := fmt.Sprintf("blob://tool/%s/%s", s.id, req.CallID)
-			if err := s.backendAppendBlob(ctx, blobRef, rawResult); err == nil {
-				resp.Artifacts = append(resp.Artifacts, tools.Artifact{Name: "result", BlobRef: blobRef})
-			}
-			tres := tools.ToolResultEvent(s.nextEventID("tool.result"), s.id, branchID, time.Now().UTC(), req, resp)
-			if err := s.backendAppendEvent(ctx, tres); err != nil {
-				return err
-			}
-			continue
-		}
-
-		tfail := tools.ToolFailureEvent(s.nextEventID("tool.failure"), s.id, branchID, time.Now().UTC(), req, resp)
-		if err := s.backendAppendEvent(ctx, tfail); err != nil {
+		if _, err := s.executeTool(ctx, branchID, tc); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (s *Session) executeTool(ctx context.Context, branchID string, tc model.ToolCall) (eventlog.Event, error) {
+	callID := tc.CallID
+	if callID == "" {
+		callID = s.nextEventID("tool.call")
+	}
+	req := tools.Request{
+		Tool:      tc.Tool,
+		CallID:    callID,
+		Args:      tc.Args,
+		TimeoutMS: 15000,
+	}
+
+	treq := tools.ToolRequestEvent(s.nextEventID("tool.request"), s.id, branchID, time.Now().UTC(), req)
+	if err := s.backendAppendEvent(ctx, treq); err != nil {
+		return eventlog.Event{}, err
+	}
+
+	toolStarted := time.Now()
+	resp := s.toolRunner.Run(ctx, req)
+	s.observeLatency("tool_call_ms", time.Since(toolStarted))
+	if resp.OK {
+		rawResult, marshalErr := json.Marshal(resp.Result)
+		if marshalErr != nil {
+			rawResult = []byte("{}")
+		}
+		blobRef := fmt.Sprintf("blob://tool/%s/%s", s.id, req.CallID)
+		if err := s.backendAppendBlob(ctx, blobRef, rawResult); err == nil {
+			resp.Artifacts = append(resp.Artifacts, tools.Artifact{Name: "result", BlobRef: blobRef})
+		}
+		tres := tools.ToolResultEvent(s.nextEventID("tool.result"), s.id, branchID, time.Now().UTC(), req, resp)
+		if err := s.backendAppendEvent(ctx, tres); err != nil {
+			return eventlog.Event{}, err
+		}
+		return tres, nil
+	}
+
+	tfail := tools.ToolFailureEvent(s.nextEventID("tool.failure"), s.id, branchID, time.Now().UTC(), req, resp)
+	if err := s.backendAppendEvent(ctx, tfail); err != nil {
+		return eventlog.Event{}, err
+	}
+	return tfail, nil
 }
 
 func (s *Session) nextEventID(kind string) string {

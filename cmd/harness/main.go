@@ -20,6 +20,7 @@ import (
 	"pancakes-harness/internal/backend/xs"
 	"pancakes-harness/internal/dream"
 	"pancakes-harness/internal/eventlog"
+	"pancakes-harness/internal/hermes"
 	"pancakes-harness/internal/memory"
 	"pancakes-harness/internal/metrics"
 	"pancakes-harness/internal/model"
@@ -63,6 +64,11 @@ const (
 
 	// v0.4.0 router unit env vars (independent of inference)
 	envRouterMode             = "HARNESS_ROUTER_MODE"
+	envRouterTaskfile         = "HARNESS_ROUTER_TASKFILE"
+	envRouterCommands         = "HARNESS_ROUTER_COMMANDS"
+	envHermesPaid             = "HARNESS_HERMES_ALLOW_PAID"
+	envHermesDecision         = "HARNESS_HERMES_DECISION"
+	envHermesMaxRequests      = "HARNESS_HERMES_MAX_REQUESTS"
 	envRouterTools            = "HARNESS_ROUTER_TOOLS"
 	envRouterDecisionEndpoint = "HARNESS_ROUTER_DECISION_ENDPOINT"
 	envRouterCallerEndpoint   = "HARNESS_ROUTER_CALLER_ENDPOINT"
@@ -94,6 +100,7 @@ type launcherConfig struct {
 	modelMode      string
 	modelEndpoint  string
 	modelTimeout   time.Duration
+	rpcPacketBytes int
 	ollamaEndpoint string
 	ollamaModel    string
 	authHeader     string
@@ -120,7 +127,13 @@ type launcherConfig struct {
 	needlePython   string
 	needleBridge   string
 
-	// v0.4.0 inference-independent router unit: "off" (default) | "local" | "jev" | "http"
+	// Router settings. Execution bindings are local and separate from model schemas.
+	routerTaskfile         string
+	routerCommands         string
+	hermesPaid             bool
+	hermesDecision         string
+	hermesMaxRequests      int
+	preferences            router.Preferences
 	routerMode             string
 	routerTools            string
 	routerDecisionEndpoint string
@@ -202,12 +215,18 @@ func runOneShot(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv
 		return 2
 	}
 
+	runner, err := buildRunner(cfg, routerUnit)
+	if err != nil {
+		fmt.Fprintf(stderr, "tool commands: %v\n", err)
+		return 2
+	}
+
 	s, err := runtime.StartSession(runtime.Config{
 		SessionID:       cfg.sessionID,
 		DefaultBranchID: cfg.branchID,
 		Backend:         b,
 		ModelAdapter:    adapter,
-		ToolRunner:      tools.NewRunner(nil),
+		ToolRunner:      runner,
 		ModelHeaders:    buildModelHeaders(cfg),
 		Router:          routerUnit,
 	})
@@ -281,12 +300,18 @@ func runServe(args []string, stdout, stderr io.Writer, getenv func(string) strin
 		return 2
 	}
 
+	runner, err := buildRunner(cfg.launcher, routerUnit)
+	if err != nil {
+		fmt.Fprintf(stderr, "tool commands: %v\n", err)
+		return 2
+	}
+
 	metricsReg := metrics.NewRegistry()
 
 	api, err := server.New(server.Config{
 		Backend:       b,
 		ModelAdapter:  adapter,
-		ToolRunner:    tools.NewRunner(nil),
+		ToolRunner:    runner,
 		ModelHeaders:  buildModelHeaders(cfg.launcher),
 		Timeout:       cfg.launcher.modelTimeout,
 		Metrics:       metricsReg,
@@ -427,6 +452,7 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 	ollamaEndpoint := ollamaEndpointDefault
 	ollamaModel := ollamaModelDefault
 	modelTimeout := defaultTimeout
+	var rpcPacketBytes int
 	backendMode := backendModeDefault
 	xsCommand := xsCommandDefault
 	sessionID := sessionIDDefault
@@ -450,6 +476,14 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 
 	routerMode := routerModeDefault
 	routerTools := routerToolsDefault
+	routerTaskfile := strings.TrimSpace(getenv(envRouterTaskfile))
+	routerCommands := strings.TrimSpace(getenv(envRouterCommands))
+	hermesPaid := parseBoolOrDefault(getenv(envHermesPaid), false)
+	hermesDecision := strings.TrimSpace(getenv(envHermesDecision))
+	hermesMaxRequests, err := parseIntOrDefault(getenv(envHermesMaxRequests), router.DefaultMaxRequests)
+	if err != nil {
+		return parsedFlags{}, fmt.Errorf("%s must be a positive integer", envHermesMaxRequests)
+	}
 	routerDecisionEndpoint := routerDecisionEndpointDefault
 	routerCallerEndpoint := routerCallerEndpointDefault
 	routerJevBin := routerJevBinDefault
@@ -464,11 +498,12 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 	routerAuthKey := routerAuthKeyDefault
 	routerBearer := routerBearerDefault
 
-	fs.StringVar(&modelMode, "model-mode", modelModeDefault, "model adapter mode: mock|http|ollama")
-	fs.StringVar(&modelEndpoint, "model-endpoint", modelEndpointDefault, "HTTP model endpoint URL")
+	fs.StringVar(&modelMode, "model-mode", modelModeDefault, "model adapter mode: mock|http|ollama|rpc")
+	fs.StringVar(&modelEndpoint, "model-endpoint", modelEndpointDefault, "HTTP model URL or absolute Unix socket path for rpc")
 	fs.StringVar(&modelAuthHeader, "model-auth-header", modelAuthHeaderDefault, "HTTP auth header name")
 	fs.StringVar(&modelAuthKey, "model-auth-key", modelAuthKeyDefault, "HTTP auth header value")
 	fs.StringVar(&modelBearer, "model-bearer-token", modelBearerDefault, "HTTP bearer token (sent as Bearer token)")
+	fs.IntVar(&rpcPacketBytes, "rpc-packet-bytes", model.DefaultRPCPacketBytes, "maximum JSON packet bytes for local RPC")
 	fs.DurationVar(&modelTimeout, "model-timeout", defaultTimeout, "model call timeout (e.g. 10s)")
 	fs.StringVar(&ollamaEndpoint, "ollama-endpoint", ollamaEndpointDefault, "Ollama API base URL")
 	fs.StringVar(&ollamaModel, "ollama-model", ollamaModelDefault, "Ollama model name")
@@ -496,7 +531,14 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 	fs.StringVar(&needleBridge, "needle-bridge", needleBridgeDefault, "path to scripts/needle_bridge.py")
 
 	// v0.4.0 inference-independent router unit
-	fs.StringVar(&routerMode, "router-mode", routerModeDefault, "router unit mode: off|local|jev|http")
+	fs.StringVar(&routerTaskfile, "router-taskfile", routerTaskfile, "Go Task file exporting cactus: tools")
+	fs.StringVar(&routerCommands, "router-commands", routerCommands, "local JSON tool command map for Hermes turns")
+	fs.BoolVar(&hermesPaid, "hermes-allow-paid", hermesPaid, "enable metered Sail and HiAPI fallback")
+	fs.StringVar(&hermesDecision, "hermes-decision", hermesDecision, "single read selection: local|jev|http")
+	fs.IntVar(&hermesMaxRequests, "hermes-max-requests", hermesMaxRequests, "Hermes provider attempts per turn including retries")
+	var preferences router.Preferences
+	fs.Func("router-preferences", "load tagged style bullets from Markdown (repeatable)", preferences.Load)
+	fs.StringVar(&routerMode, "router-mode", routerModeDefault, "router unit mode: off|local|jev|http|hermes")
 	fs.StringVar(&routerTools, "router-tools", routerToolsDefault, "tool catalog JSON path for router unit")
 	fs.StringVar(&routerDecisionEndpoint, "router-decision-endpoint", routerDecisionEndpointDefault, "HTTP decision model endpoint")
 	fs.StringVar(&routerCallerEndpoint, "router-caller-endpoint", routerCallerEndpointDefault, "HTTP tool-call model endpoint")
@@ -532,11 +574,32 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 	if routerMode == "" {
 		routerMode = "off"
 	}
-	if routerMode != "off" && routerMode != "local" && routerMode != "jev" && routerMode != "http" {
+	if routerMode != "off" && routerMode != "local" && routerMode != "jev" && routerMode != "http" && routerMode != "hermes" {
 		return parsedFlags{}, fmt.Errorf("%w: %q", errUnsupportedRouterMode, routerMode)
 	}
-	if routerMode == "http" && strings.TrimSpace(routerDecisionEndpoint) == "" {
-		return parsedFlags{}, errors.New("router decision endpoint is required when router-mode=http")
+	if routerTaskfile != "" && (routerMode != "hermes" || routerCommands != "" || routerTools != "") {
+		return parsedFlags{}, errors.New("router-taskfile requires router-mode=hermes and replaces router-tools and router-commands")
+	}
+	if routerMode == "hermes" && hermesDecision != "" && hermesDecision != "local" && hermesDecision != "jev" && hermesDecision != "http" {
+		return parsedFlags{}, errors.New("hermes-decision must be local, jev or http")
+	}
+	if hermesMaxRequests < 1 {
+		return parsedFlags{}, errors.New("hermes-max-requests must be positive")
+	}
+	if (routerMode == "http" || routerMode == "hermes" && hermesDecision == "http") && strings.TrimSpace(routerDecisionEndpoint) == "" {
+		return parsedFlags{}, errors.New("router decision endpoint is required for HTTP decisions")
+	}
+	if routerMode == "hermes" && strings.TrimSpace(getenv(envModelTimeout)) == "" {
+		// Leave enough time for several sequential decisions and failover.
+		explicit := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "model-timeout" {
+				explicit = true
+			}
+		})
+		if !explicit {
+			modelTimeout = 90 * time.Second
+		}
 	}
 	routerAuthHeader = strings.TrimSpace(routerAuthHeader)
 	routerAuthKey = strings.TrimSpace(routerAuthKey)
@@ -550,7 +613,7 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 	}
 
 	if !routeOnly {
-		if modelMode != "mock" && modelMode != "http" && modelMode != "ollama" {
+		if modelMode != "mock" && modelMode != "http" && modelMode != "ollama" && modelMode != "rpc" {
 			return parsedFlags{}, fmt.Errorf("%w: %q", errUnsupportedModelMode, modelMode)
 		}
 		if backendMode != "memory" && backendMode != "xs" {
@@ -587,6 +650,7 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 			modelMode:              modelMode,
 			modelEndpoint:          modelEndpoint,
 			modelTimeout:           modelTimeout,
+			rpcPacketBytes:         rpcPacketBytes,
 			ollamaEndpoint:         ollamaEndpoint,
 			ollamaModel:            ollamaModel,
 			authHeader:             modelAuthHeader,
@@ -608,6 +672,12 @@ func parseLauncherFlagsWithMode(args []string, getenv func(string) string, route
 			needlePython:           needlePython,
 			needleBridge:           needleBridge,
 			routerMode:             routerMode,
+			routerTaskfile:         routerTaskfile,
+			routerCommands:         routerCommands,
+			hermesPaid:             hermesPaid,
+			hermesDecision:         hermesDecision,
+			hermesMaxRequests:      hermesMaxRequests,
+			preferences:            preferences,
 			routerTools:            strings.TrimSpace(routerTools),
 			routerDecisionEndpoint: strings.TrimSpace(routerDecisionEndpoint),
 			routerCallerEndpoint:   strings.TrimSpace(routerCallerEndpoint),
@@ -666,6 +736,8 @@ func buildAdapter(cfg launcherConfig) (model.Adapter, error) {
 				return []byte(`{"decision":"answer","answer":"demo response"}`), nil
 			},
 		}, nil
+	case "rpc":
+		return model.NewRPCAdapter(cfg.modelEndpoint, cfg.rpcPacketBytes, cfg.modelTimeout)
 	case "http":
 		return model.NewHTTPAdapter(model.HTTPConfig{
 			Endpoint:     cfg.modelEndpoint,
@@ -827,17 +899,51 @@ func buildAuditConfig(cfg launcherConfig) audit.Config {
 	}
 }
 
+// Commands are an explicit local opt-in. Catalog descriptions and model
+// replies cannot name executables or supply argv.
+func buildRunner(cfg launcherConfig, r *router.Router) (*tools.Runner, error) {
+	if cfg.routerCommands == "" && cfg.routerTaskfile == "" {
+		return tools.NewRunner(nil), nil
+	}
+	if !r.Planning() || r.Status().ToolCaller == "" {
+		return nil, errors.New("tool execution requires Hermes and a configured tool caller")
+	}
+	if cfg.routerTaskfile != "" {
+		commands := make(map[string]tools.CommandSpec)
+		for _, name := range r.ToolNames() {
+			commands[name] = tools.CommandSpec{Path: "task", Args: []string{"--silent", "--taskfile", cfg.routerTaskfile, taskPrefix + name}}
+		}
+		return tools.NewRunner(commands), nil
+	}
+	raw, err := os.ReadFile(cfg.routerCommands)
+	if err != nil {
+		return nil, err
+	}
+	var commands map[string]tools.CommandSpec
+	if err := json.Unmarshal(raw, &commands); err != nil {
+		return nil, err
+	}
+	for name, command := range commands {
+		if !r.HasTool(name) || strings.TrimSpace(command.Path) == "" {
+			return nil, fmt.Errorf("unknown tool or empty path for %q", name)
+		}
+	}
+	return tools.NewRunner(commands), nil
+}
+
 func buildRouter(cfg launcherConfig) (*router.Router, error) {
 	if cfg.routerMode == "" || cfg.routerMode == "off" {
 		return nil, nil
 	}
 	var catalog router.Catalog
-	if cfg.routerTools != "" {
-		var err error
+	var err error
+	if cfg.routerTaskfile != "" {
+		catalog, err = taskCatalog(cfg.routerTaskfile)
+	} else if cfg.routerTools != "" {
 		catalog, err = router.LoadCatalog(cfg.routerTools)
-		if err != nil {
-			return nil, err
-		}
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	var caller router.ToolCaller
@@ -858,10 +964,18 @@ func buildRouter(cfg launcherConfig) (*router.Router, error) {
 		}
 	}
 
+	var planner *hermes.Client
 	var decision router.DecisionModel
-	switch cfg.routerMode {
-	case "local":
-		decision = router.RuleDecisionModel{}
+	decisionMode := cfg.routerMode
+	if cfg.routerMode == "hermes" {
+		planner = hermes.New(cfg.hermesPaid)
+		decisionMode = cfg.hermesDecision
+	}
+	switch decisionMode {
+	case "", "local":
+		if planner == nil {
+			decision = router.RuleDecisionModel{}
+		}
 	case "jev":
 		bin := cfg.routerJevBin
 		if bin == "" {
@@ -886,6 +1000,9 @@ func buildRouter(cfg launcherConfig) (*router.Router, error) {
 		Catalog:       catalog,
 		ToolCaller:    caller,
 		DecisionModel: decision,
+		Planner:       planner,
+		MaxRequests:   cfg.hermesMaxRequests,
+		Preferences:   cfg.preferences,
 		Policy: router.Policy{
 			MinProbability: cfg.routerMinProb,
 			MinMargin:      cfg.routerMinMargin,
@@ -967,9 +1084,11 @@ Usage:
 
 One-shot flags:
   -model-mode string
-        model adapter mode: mock|http|ollama
+        model adapter mode: mock|http|ollama|rpc
   -model-endpoint string
-        HTTP model endpoint URL
+        HTTP model URL or absolute Unix socket path for rpc
+  -rpc-packet-bytes int
+        maximum JSON packet bytes for local RPC (default 65536)
   -model-auth-header string
         HTTP auth header name
   -model-auth-key string
@@ -990,8 +1109,20 @@ One-shot flags:
         session id
   -branch-id string
         branch id
+  -router-commands string
+        local JSON tool command map for Hermes turns
   -router-mode string
-        inference-independent router mode: off|local|jev|http
+        router mode: off|local|jev|http|hermes
+  -hermes-allow-paid
+        enable metered Sail and HiAPI fallback
+  -hermes-decision string
+        single read selection: local (explicit /tool only), jev or http
+  -hermes-max-requests int
+        maximum Hermes attempts including retries (default 4)
+  -router-preferences string
+        Markdown file with tagged style rules (repeatable)
+  -router-taskfile string
+        Go Task file exporting cactus: tools (Hermes)
   -router-tools string
         tool catalog JSON path for the router unit
 
@@ -1017,9 +1148,11 @@ Usage:
 
 Flags:
   -model-mode string
-        model adapter mode: mock|http|ollama
+        model adapter mode: mock|http|ollama|rpc
   -model-endpoint string
-        HTTP model endpoint URL
+        HTTP model URL or absolute Unix socket path for rpc
+  -rpc-packet-bytes int
+        maximum JSON packet bytes for local RPC (default 65536)
   -model-auth-header string
         HTTP auth header name
   -model-auth-key string
@@ -1050,8 +1183,20 @@ Flags:
         python interpreter for the needle bridge
   -needle-bridge string
         path to scripts/needle_bridge.py
+  -router-commands string
+        local JSON tool command map for Hermes turns
   -router-mode string
-        inference-independent router unit: off|local|jev|http
+        router unit: off|local|jev|http|hermes
+  -hermes-allow-paid
+        enable metered Sail and HiAPI fallback
+  -hermes-decision string
+        single read selection: local (explicit /tool only), jev or http
+  -hermes-max-requests int
+        maximum Hermes attempts including retries (default 4)
+  -router-preferences string
+        Markdown file with tagged style rules (repeatable)
+  -router-taskfile string
+        Go Task file exporting cactus: tools (Hermes)
   -router-tools string
         tool catalog JSON path for router unit
   -router-decision-endpoint string
@@ -1082,7 +1227,15 @@ and prints the RouteDecision JSON without invoking any inference adapter.
 
 Flags:
   -router-mode string
-        decision backend: local|jev|http (default local)
+        decision backend: local|jev|http|hermes (default local)
+  -hermes-allow-paid
+        enable metered Sail and HiAPI fallback
+  -hermes-decision string
+        single read selection: local (explicit /tool only), jev or http
+  -hermes-max-requests int
+        maximum Hermes attempts including retries (default 4)
+  -router-taskfile string
+        Go Task file exporting cactus: tools (Hermes)
   -router-tools string
         tool catalog JSON path
   -router-decision-endpoint string

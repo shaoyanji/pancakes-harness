@@ -119,12 +119,16 @@ This is what makes the system locally explainable:
 
 The remote model call is just one contracted execution step.
 
-It must obey a hard envelope budget:
+For HTTP, the hard envelope budget includes
 
 - request line
 - headers
 - JSON body
-- total under 14,336 bytes
+- total at most 14,336 bytes
+
+Local JSON-RPC over a Unix socket applies its own byte limit to the selected
+packet. HTTP-based RPC still uses the HTTP ceiling. The transport determines
+how to measure the packet after the runtime selects relevant context.
 
 That means the system cannot treat remote requests as full transcript replays.
 It must instead:

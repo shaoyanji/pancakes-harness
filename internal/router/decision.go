@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"pancakes-harness/internal/modelhttp"
 )
 
 // DecisionModel chooses one labeled lane from a bounded DecisionRequest.
@@ -138,14 +140,14 @@ func (h HTTPDecisionModel) Decide(ctx context.Context, req DecisionRequest) (Ver
 	if header == "" {
 		header = "Authorization"
 	}
-	if len(payload)+len(endpoint)+len(header)+len(h.APIKey)+512 > MaxEnvelopeBytes {
-		return Verdict{}, fmt.Errorf("%w: decision payload=%d bytes", ErrBudgetExceeded, len(payload))
-	}
 	timeout := h.Timeout
 	if timeout <= 0 {
 		timeout = DefaultDecisionTimeout
 	}
-	client := noRedirectClient(h.Client, timeout)
+	client := h.Client
+	if client == nil {
+		client = &http.Client{Timeout: timeout}
+	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return Verdict{}, fmt.Errorf("build http decision request: %w", err)
@@ -154,7 +156,7 @@ func (h HTTPDecisionModel) Decide(ctx context.Context, req DecisionRequest) (Ver
 	if h.APIKey != "" {
 		httpReq.Header.Set(header, h.APIKey)
 	}
-	resp, err := client.Do(httpReq)
+	resp, err := modelhttp.Do(client, httpReq)
 	if err != nil {
 		return Verdict{}, fmt.Errorf("http decision: %w", err)
 	}

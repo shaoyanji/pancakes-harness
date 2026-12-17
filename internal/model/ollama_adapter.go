@@ -9,6 +9,9 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"pancakes-harness/internal/assembler"
+	"pancakes-harness/internal/modelhttp"
 )
 
 type OllamaConfig struct {
@@ -35,7 +38,7 @@ func NewOllamaAdapter(cfg OllamaConfig) *OllamaAdapter {
 
 func (a *OllamaAdapter) Name() string { return "ollama" }
 
-func (a *OllamaAdapter) StatelessCall(ctx context.Context, req Request) ([]byte, error) {
+func (a *OllamaAdapter) request(ctx context.Context, packet []byte) (*http.Request, error) {
 	endpoint := strings.TrimSpace(a.cfg.Endpoint)
 	modelName := strings.TrimSpace(a.cfg.Model)
 	if endpoint == "" {
@@ -44,7 +47,7 @@ func (a *OllamaAdapter) StatelessCall(ctx context.Context, req Request) ([]byte,
 	if modelName == "" {
 		return nil, fmt.Errorf("%w: ollama model is required", ErrAdapterCallFailed)
 	}
-	body, err := buildOllamaChatRequest(modelName, req.Packet)
+	body, err := buildOllamaChatRequest(modelName, packet)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrAdapterCallFailed, err)
 	}
@@ -56,9 +59,21 @@ func (a *OllamaAdapter) StatelessCall(ctx context.Context, req Request) ([]byte,
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	resp, err := a.client.Do(httpReq)
+	return httpReq, nil
+}
+
+func (a *OllamaAdapter) PacketBudget() assembler.Budget {
+	return httpPacketBudget(a.request)
+}
+
+func (a *OllamaAdapter) StatelessCall(ctx context.Context, req Request) ([]byte, error) {
+	httpReq, err := a.request(ctx, req.Packet)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrAdapterCallFailed, err)
+		return nil, err
+	}
+	resp, err := modelhttp.Do(a.client, httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrAdapterCallFailed, err)
 	}
 	defer resp.Body.Close()
 

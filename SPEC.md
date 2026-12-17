@@ -34,12 +34,12 @@ Non-negotiable invariants:
          │  ┌──────────────┐ ┌─────────────┐  │   │                                    │
          │  │ ToolCaller   │ │ Decision    │  │   │  - Event Spine + Branch DAG        │
          │  │ (propose)    │ │ Model (lane)│  │   │  - Per-branch serialization lock   │
-         │  └──────┬───────┘ └──────┬──────┘  │   │  - Deterministic 14,336B assembler │
+         │  └──────┬───────┘ └──────┬──────┘  │   │  - Transport-aware assembly       │
          │         └────────┬───────┘         │   │  - Spine-only egress filtering     │
          │                  ▼                 │   │  - Optional Preprocess + Compactor │
          │    Deterministic Safety Gates:     │   │  - Main Inference Adapter          │
          │    1. Validation before confidence │   │    (internal/model: mock|http|     │
-         │    2. Multi-call escalation        │   │     ollama)                        │
+         │    2. Multi-call escalation        │   │     ollama|rpc)                    │
          │    3. Optional tooling.Gate AST    │   └────────────────────────────────────┘
          │    4. Prob/margin confidence gate  │
          │    5. Write-safety gate            │
@@ -92,6 +92,106 @@ The router unit is a first-class, standalone component that owns all **decision-
 | `escalate` | Multi-call or decision model chose escalate | Short-circuits before main inference; hands off for planning |
 | `decline` | Unknown tool or missing required argument | Short-circuits before main inference; refuses invalid call |
 
+#### Hermes planner
+
+With `-router-mode hermes`, `Router.Next` first checks for an explicit
+`/tool <read-only name> <task>` at turn entry. Optionally Jev or an HTTP
+classifier can select a read with a confident verdict from descriptions alone
+for questions up to 1,024 bytes without external context. Classifier failures
+fall back to Hermes while the turn context is active. Both paths use
+`Router.Bind`, apply the execution gates and return a compact result directly.
+The `router.decision` receipt has `hermes_attempts: 0` for these reads.
+
+Other requests use the ordered Hermes provider snapshot to choose a single
+JSON action before tool binding. Every attempt measures its
+HTTP/1.1 request line, headers and encoded body against 14,336 bytes. The client
+skips oversized requests and rejects a step when no eligible request fits.
+Completions request at most 512 tokens. The per-attempt deadline is 12 seconds,
+with 60 seconds per decision and the enclosing turn deadline taking precedence.
+
+- `answer` finishes a turn directly. Standalone `route` and `/v1/route` offer
+  `direct_inference` instead and perform no lookups or execution.
+- `recall` accepts up to 128 bytes of keywords. SQLite ranks by matching terms,
+  rarity and recency within the session and branch before the current turn.
+  User and agent turns and checkpoint summaries qualify up to 512 encoded bytes
+  each. The index excludes blobs, tools, operational events, marked private
+  records and recognized credential patterns. At most three distinct facts fit
+  in the 1,024-byte JSON result. External context up to 1,024 bytes accompanies
+  the first decision. Longer context contributes eligible whole lines to the
+  temporary index. Selected lines get local `packet.context` receipts with the zero-based line index and SHA-256 digest.
+- `execute_tool` requires a configured caller and, for execution, a local command
+  binding. `Router.Bind` passes a single schema and a subtask up to 1,024 bytes to
+  the caller. The existing gates use the planner's self-reported probability and
+  margin. Ungrounded proposals produce `decline`. A tool summary of up to 1,024
+  bytes can be returned directly or become the next observation. Larger results
+  stay local and the planner receives a status message.
+- Repeated normalized queries or identical bound calls produce `escalate`.
+  Each step replaces the previous evidence and can retain a note up to 256 bytes.
+  Calls with different arguments can return equal summaries. A recall with
+  no new facts or a failed tool leaves only `answer` and `escalate` for the
+  next decision. The same applies on the final reasoning step or
+  final Hermes attempt. Both limits default to four. Retries consume attempts,
+  skipped providers do not. A fallback that uses the last attempt on a
+  nonterminal action causes escalation before any further work.
+
+In reasoning requests, optional `style` contains whole guidance lines selected
+from explicitly configured Markdown files in argument and line order.
+`- [style:word] guidance` matches a case-insensitive word (letters and digits)
+in the current question. `*` matches every question. Each line must contain
+1–256 bytes of guidance. Skip rules that would exceed 256 bytes total including
+newlines. Packet receipts store `style_sha256` when guidance was selected.
+
+Each successful decision records `packet.sent` with input references, step,
+provider, model, attempts, winning `envelope_bytes` and `total_envelope_bytes`
+across attempts. It also records `response.received` and `router.decision` with
+the action. The latter includes the step, recall query and `return_summary` flag.
+Exhausting the attempt budget records the last attempted envelope and an
+`exhausted` route status without a successful response event. If all eligible
+providers fail before the limit, the receipt records `failed` and the API
+returns the planner error. The API reports
+the last attempted envelope size.
+
+#### Go Task binding
+
+With `-router-taskfile`, startup reads `task --taskfile <path> --list --json`.
+Only named `cactus:<name>` tasks with descriptions are eligible. Their
+JSON `summary` supplies `parameters` and `read_only` (default false). Task names
+and descriptions come from the listing. Execution invokes
+`task --silent --taskfile <path> cactus:<name>` with the normal JSON request on
+stdin. The supplied tasks bind arguments as data and limit summaries to 1,024
+bytes with an explicit omission marker. For `grep`, the optional
+`additional_paths` array adds up to seven files to the required `path`.
+The adapter validates every file before searching and divides the summary
+budget across labelled files. Taskfiles are trusted local configuration.
+
+The optional `Taskfile.tmux.yml` includes the file tools and 12 tmux tools.
+Only `tmux_list` and `tmux_capture` are read-only among the tmux tools.
+The adapter selects a separate tmux socket by workspace path. Session,
+window and pane IDs are local to that server's lifetime. Start, new-window
+and split return the three IDs in order. Jobs come from a fixed list of
+Go Task entries. The launcher returns immediately. Capture can wait up to
+five seconds locally and reports the pane process status separately from
+tool success. Lists page by row offset and captures retain the most recent
+UTF-8 output within the 1,024-byte summary budget. Captures preserve row
+spaces when they fit. On overflow the adapter marks any removal of trailing
+spaces before dropping and marking older output as needed. A failed job can be
+inspected and rerun until the pane is closed.
+
+The first line of a capture is the pane ID and a status. `running` means
+the terminal is live. `status pending` means tmux has observed the terminal
+close but has yet to report an exit code or signal. During a bounded wait,
+a second pending observation starts one background no-op on the tmux
+server to prompt collection of exited children. The deadline still applies.
+A final result is `exited=N` or, when tmux exposes the signal, `signal=N`.
+The tool's `ok` flag describes the capture operation.
+
+Bagua captions use tmux pane borders and the status bar, outside the text
+returned by `tmux_capture`. The server reads `PANCAKES_TMUX_NOTIFY=1` at
+startup to enable the `pane-died` hook for named jobs. Each exit, including
+a rerun, sends the job, session, pane ID and exit status to libnotify.
+The background notifier has a three-second timeout. Notification failure
+does not change the pane result.
+
 #### Spine Durability and Egress Isolation
 
 - When the router runs inside a runtime turn, the kernel appends a durable `router.decision` event (`eventlog.KindRouterDecision`) to the local event spine.
@@ -113,6 +213,28 @@ The router unit is a first-class, standalone component that owns all **decision-
 
 ---
 
+### Outbound model transport
+
+The outbound adapter selects the budget independently of CLI or HTTP ingress.
+HTTP assembly measures the encoded body, including any Ollama wrapper, with
+768 bytes of headroom. The transport checks the serialized HTTP/1.1 request
+against 14,336 bytes before sending and disables redirect replay. Hermes and
+other HTTP model lanes enforce the same hard ceiling independently.
+
+`-model-mode rpc` requires an absolute Unix socket path in `-model-endpoint`.
+Each connection carries a newline-delimited JSON-RPC 2.0 call to
+`model.statelessCall`, ID 1. The named parameters are the selected packet.
+`-rpc-packet-bytes` is a positive limit on those bytes (default 65,536),
+excluding RPC framing. The peer returns a matching ID and a structured model
+response in `result` within a 1 MiB response line. Timeout or cancellation
+closes the connection. Both transports use deterministic compaction and reject
+irreducible oversize packets.
+
+Packet candidate and sent events add `adapter` and `byte_budget` metadata.
+`envelope_bytes` counts HTTP request bytes or RPC parameter bytes. The consult
+manifest records the active budget and measures the manifest itself in
+`actual_bytes`.
+
 ## 3. CLI and HTTP Surfaces
 
 ### CLI Binaries (all built and checked by `flake.nix`)
@@ -130,7 +252,7 @@ The router unit is a first-class, standalone component that owns all **decision-
 harness route -router-mode local "status check"
 ```
 
-Runs the router unit **without constructing a backend or main inference model adapter**, outputting the JSON `RouteDecision`. The subcommand uses `local` when the mode is unset or `off`; it also accepts `jev` and `http`. Use `-router-tools tools.json` to supply a tool catalog.
+Runs the router unit **without constructing a backend or main inference model adapter**, outputting the JSON `RouteDecision`. The subcommand uses `local` when the mode is unset or `off`; it also accepts `jev`, `http`, and `hermes`. Use `-router-tools tools.json` to supply a tool catalog.
 
 ### HTTP Endpoints (`harness serve`)
 
@@ -149,7 +271,13 @@ Runs the router unit **without constructing a backend or main inference model ad
 
 | Flag | Env Var | Default | Description |
 |---|---|---|---|
-| `-router-mode` | `HARNESS_ROUTER_MODE` | `off` | `off` \| `local` \| `jev` \| `http` |
+| `-router-mode` | `HARNESS_ROUTER_MODE` | `off` | `off` \| `local` \| `jev` \| `http` \| `hermes` |
+| `-router-taskfile` | `HARNESS_ROUTER_TASKFILE` | `""` | Discover and run local `cactus:` tasks in Hermes mode. Mutually exclusive with `-router-tools` and `-router-commands`. |
+| `-router-commands` | `HARNESS_ROUTER_COMMANDS` | `""` | Hermes execution map from tool names to local paths and fixed arguments |
+| `-hermes-allow-paid` | `HARNESS_HERMES_ALLOW_PAID` | `false` | Enable Sail and HiAPI fallback with configured credentials |
+| `-hermes-decision` | `HARNESS_HERMES_DECISION` | `local` | Explicit reads locally, optional `jev` or `http` for natural language |
+| `-hermes-max-requests` | `HARNESS_HERMES_MAX_REQUESTS` | `4` | Total Hermes provider attempts per turn including fallback |
+| `-router-preferences` | — | disabled | Repeatable path to tagged Markdown guidance for Hermes reasoning |
 | `-router-tools` | `HARNESS_ROUTER_TOOLS` | `""` | Path to JSON tool catalog |
 | `-router-decision-endpoint` | `HARNESS_ROUTER_DECISION_ENDPOINT` | `""` | Required HTTP endpoint for `DecisionModel` in `http` mode |
 | `-router-caller-endpoint` | `HARNESS_ROUTER_CALLER_ENDPOINT` | `""` | Optional HTTP endpoint for `ToolCaller` in any enabled router mode |

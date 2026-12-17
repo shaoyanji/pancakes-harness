@@ -517,7 +517,7 @@ func (s *Server) handleAgentCall(w http.ResponseWriter, r *http.Request) {
 	}
 
 	trace := s.findTrace(req.SessionID, branch)
-	manifest, err := buildConsultManifest(req.SessionID, branch, fingerprint, pfResult, task, res.Selected, res.SelectionExplanation)
+	manifest, err := s.buildConsultManifest(req.SessionID, branch, fingerprint, pfResult, task, res.Selected, res.SelectionExplanation)
 	if err != nil {
 		s.cfg.Metrics.IncError(route)
 		out := coalescedAgentCallResult{
@@ -976,7 +976,11 @@ func buildAgentCallText(task string, refs []string, constraints map[string]strin
 	return strings.Join(lines, "\n"), nil
 }
 
-func buildConsultManifest(sessionID, branchID, fingerprint string, pf preflight.Result, task string, selected []egress.Selected, explanation *egress.Explanation) (consult.Manifest, error) {
+func (s *Server) buildConsultManifest(sessionID, branchID, fingerprint string, pf preflight.Result, task string, selected []egress.Selected, explanation *egress.Explanation) (consult.Manifest, error) {
+	limit := assembler.MaxEnvelopeBytes
+	if !s.cfg.Router.Planning() {
+		limit = model.BudgetFor(s.cfg.ModelAdapter).Limit()
+	}
 	return consult.Generate(consult.Input{
 		SessionID:     sessionID,
 		BranchID:      branchID,
@@ -986,7 +990,7 @@ func buildConsultManifest(sessionID, branchID, fingerprint string, pf preflight.
 		Refs:          pf.Refs,
 		Constraints:   pf.Constraints,
 		SelectedItems: consultSelectedItems(selected),
-		ByteBudget:    assembler.MaxEnvelopeBytes,
+		ByteBudget:    limit,
 		Compacted:     false,
 		Truncated:     false,
 		TaskSummary:   task,

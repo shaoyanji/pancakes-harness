@@ -8,104 +8,78 @@ import (
 	"strings"
 )
 
+// Budget defaults to the HTTP envelope. Only a non-HTTP adapter supplies
+// a positive RPC packet limit, which applies to the selected JSON alone.
+type Budget struct {
+	RPCPacketBytes int
+	// MeasureHTTP accounts for adapter-specific framing such as Ollama's
+	// schema and quoted packet before deciding whether to compact.
+	MeasureHTTP func([]byte) (Measurement, error)
+}
+
+func (b Budget) Limit() int {
+	if b.RPCPacketBytes > 0 {
+		return b.RPCPacketBytes
+	}
+	return MaxEnvelopeBytes
+}
+
 func Assemble(req Request) (Result, error) {
+	return Budget{}.Assemble(req)
+}
+
+func (b Budget) Assemble(req Request) (Result, error) {
 	normalized := normalizeRequest(req)
 	body := normalized.Body
-	externalContextBytes := len(body.ExternalContext)
-	externalContextStatus := "omitted"
-	if body.ExternalContext != "" {
-		externalContextStatus = "included"
-	}
-	externalContextDropped := false
-
-	headerBytes := measureHeaders(normalized.Headers)
-	requestLineBytes := len(normalized.Method) + 1 + len(normalized.Path) + len(" HTTP/1.1\r\n")
-	bodyBudget := MaxEnvelopeBytes - SafetyMarginBytes - requestLineBytes - headerBytes
-	if bodyBudget < 0 {
-		bodyBudget = 0
+	body.CompactStage = 0
+	externalBytes := len(body.ExternalContext)
+	status := "omitted"
+	if externalBytes > 0 {
+		status = "included"
 	}
 
-	for stage := 0; stage <= 7; stage++ {
-		body.CompactStage = stage
-		bodyJSON, bodyBytes, err := marshalDeterministicBody(body)
+	measurement := Measurement{BodyBudgetBytes: b.Limit()}
+	if b.RPCPacketBytes <= 0 && b.MeasureHTTP == nil {
+		measurement.HeaderBytes = measureHeaders(normalized.Headers)
+		measurement.RequestLineBytes = len(normalized.Method) + 1 + len(normalized.Path) + len(" HTTP/1.1\r\n")
+		measurement.BodyBudgetBytes = max(0, MaxEnvelopeBytes-SafetyMarginBytes-measurement.RequestLineBytes-measurement.HeaderBytes)
+	}
+
+	for {
+		data, size, err := marshalDeterministicBody(body)
 		if err != nil {
 			return Result{}, err
 		}
-		envelopeBytes := requestLineBytes + headerBytes + bodyBytes
-
-		if bodyBytes <= bodyBudget && envelopeBytes <= MaxEnvelopeBytes {
-			return Result{
-				BodyJSON:              bodyJSON,
-				Stage:                 stage,
-				Body:                  body,
-				ExternalContextStatus: externalContextStatus,
-				ExternalContextBytes:  externalContextBytes,
-				Measurement: Measurement{
-					RequestLineBytes: requestLineBytes,
-					HeaderBytes:      headerBytes,
-					BodyBudgetBytes:  bodyBudget,
-					BodyBytes:        bodyBytes,
-					EnvelopeBytes:    envelopeBytes,
-				},
-			}, nil
-		}
-
-		if body.ExternalContext != "" && !externalContextDropped {
-			bodyWithoutExternal := cloneBody(body)
-			bodyWithoutExternal.ExternalContext = ""
-			bodyWithoutExternal.CompactStage = stage
-			bodyWithoutExternalJSON, bodyWithoutExternalBytes, err := marshalDeterministicBody(bodyWithoutExternal)
+		measurement.BodyBytes = size
+		measurement.EnvelopeBytes = measurement.RequestLineBytes + measurement.HeaderBytes + size
+		if b.MeasureHTTP != nil {
+			measurement, err = b.MeasureHTTP(data)
 			if err != nil {
 				return Result{}, err
 			}
-			envelopeWithoutExternal := requestLineBytes + headerBytes + bodyWithoutExternalBytes
-			if bodyWithoutExternalBytes <= bodyBudget && envelopeWithoutExternal <= MaxEnvelopeBytes {
-				return Result{
-					BodyJSON:              bodyWithoutExternalJSON,
-					Stage:                 stage,
-					Body:                  bodyWithoutExternal,
-					ExternalContextStatus: "dropped_budget",
-					ExternalContextBytes:  externalContextBytes,
-					Measurement: Measurement{
-						RequestLineBytes: requestLineBytes,
-						HeaderBytes:      headerBytes,
-						BodyBudgetBytes:  bodyBudget,
-						BodyBytes:        bodyWithoutExternalBytes,
-						EnvelopeBytes:    envelopeWithoutExternal,
-					},
-				}, nil
-			}
-			body = bodyWithoutExternal
-			externalContextStatus = "dropped_budget"
-			externalContextDropped = true
 		}
-
-		if stage == 7 {
-			finalBodyJSON, finalBodyBytes, err := marshalDeterministicBody(body)
-			if err != nil {
-				return Result{}, err
-			}
-			finalEnvelopeBytes := requestLineBytes + headerBytes + finalBodyBytes
-			return Result{
-				BodyJSON:              finalBodyJSON,
-				Stage:                 stage,
-				Body:                  body,
-				ExternalContextStatus: externalContextStatus,
-				ExternalContextBytes:  externalContextBytes,
-				Measurement: Measurement{
-					RequestLineBytes: requestLineBytes,
-					HeaderBytes:      headerBytes,
-					BodyBudgetBytes:  bodyBudget,
-					BodyBytes:        finalBodyBytes,
-					EnvelopeBytes:    finalEnvelopeBytes,
-				},
-			}, ErrPacketRejectedBudget
+		result := Result{
+			BodyJSON:              data,
+			Stage:                 body.CompactStage,
+			Body:                  body,
+			ExternalContextStatus: status,
+			ExternalContextBytes:  externalBytes,
+			Measurement:           measurement,
 		}
-
-		body = applyCompactionStage(body, stage+1)
+		if measurement.BodyBytes <= measurement.BodyBudgetBytes && measurement.EnvelopeBytes <= b.Limit() {
+			return result, nil
+		}
+		if body.ExternalContext != "" {
+			body.ExternalContext = ""
+			status = "dropped_budget"
+			continue
+		}
+		if body.CompactStage == 7 {
+			return result, ErrPacketRejectedBudget
+		}
+		body.CompactStage++
+		body = applyCompactionStage(body, body.CompactStage)
 	}
-
-	return Result{}, ErrPacketRejectedBudget
 }
 
 func normalizeRequest(req Request) Request {

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"pancakes-harness/internal/eventlog"
+	"pancakes-harness/internal/modelhttp"
 	"pancakes-harness/internal/summaries"
 )
 
@@ -50,15 +51,8 @@ type CompactMetrics struct {
 	MergePass      bool
 }
 
-const (
-	// ChunkThresholdBytes is the input size above which we chunk-then-merge.
-	// Research shows Gemini quality degrades for summarization above ~200k tokens.
-	// At ~4 chars/token that's ~800KB, but we conservatively threshold on raw bytes.
-	ChunkThresholdBytes = 400_000
-
-	// MaxChunkEvents caps how many events go into a single Gemini call.
-	MaxChunkEvents = 200
-)
+// MaxChunkEvents also bounds the work needed to measure a candidate batch.
+const MaxChunkEvents = 200
 
 // GeminiCompactor orchestrates the full compaction pipeline:
 // events → (chunk if needed) → Gemini calls → parse ASTs → merge → validate → checkpoint.
@@ -84,7 +78,7 @@ func (c *GeminiCompactor) CompactContext(ctx context.Context, req CompactRequest
 		return CompactResponse{}, ErrEmptyLeaf
 	}
 
-	// Step 1: Serialize all events and measure input size
+	// Serialize all events and measure input size
 	serialized := make([]eventlog.SerializedEvent, 0, len(req.Events))
 	inputBytes := 0
 	for _, e := range req.Events {
@@ -93,69 +87,30 @@ func (c *GeminiCompactor) CompactContext(ctx context.Context, req CompactRequest
 		inputBytes += len(se.Text) + len(se.Summary)
 	}
 
-	// Step 2: Decide single-pass vs chunk-then-merge
-	var ast TokenAST
-	var totalInputTokens, totalOutputTokens int
-	var totalGeminiLatency time.Duration
-	chunkCount := 1
-	mergePass := false
-
-	if inputBytes <= ChunkThresholdBytes && len(req.Events) <= MaxChunkEvents {
-		// Single-pass: input is small enough
-		result, err := c.compactSinglePass(ctx, serialized, req.SessionID, req.BranchID)
-		if err != nil {
-			return CompactResponse{}, err
-		}
-		ast = result.ast
-		totalInputTokens = result.inputTokens
-		totalOutputTokens = result.outputTokens
-		totalGeminiLatency = result.latency
-	} else {
-		// Chunk-then-merge
-		chunks := splitIntoChunks(serialized, MaxChunkEvents)
-		chunkCount = len(chunks)
-
-		if chunkCount == 1 {
-			// Shouldn't happen but handle gracefully
-			result, err := c.compactSinglePass(ctx, chunks[0], req.SessionID, req.BranchID)
-			if err != nil {
-				return CompactResponse{}, err
-			}
-			ast = result.ast
-			totalInputTokens = result.inputTokens
-			totalOutputTokens = result.outputTokens
-			totalGeminiLatency = result.latency
-		} else {
-			// Multi-pass: compact each chunk, then merge
-			mergeResult, err := c.compactChunkAndMerge(ctx, chunks, req.SessionID, req.BranchID)
-			if err != nil {
-				return CompactResponse{}, err
-			}
-			ast = mergeResult.ast
-			totalInputTokens = mergeResult.totalInputTokens
-			totalOutputTokens = mergeResult.totalOutputTokens
-			totalGeminiLatency = mergeResult.totalLatency
-			mergePass = true
-		}
+	// Plan all input batches locally before spending a provider request.
+	chunks, err := fitBatches(ctx, c.adapter, serialized, req.BranchID, BuildCompactionPrompt)
+	if err != nil {
+		return CompactResponse{}, fmt.Errorf("size compaction events: %w", err)
 	}
-
-	// Step 3: Validate AST structure
-	if err := ast.Validate(); err != nil {
-		return CompactResponse{}, fmt.Errorf("validate AST: %w", err)
+	metrics := CompactMetrics{
+		InputEvents: len(req.Events), InputBytes: inputBytes,
+		ChunkCount: len(chunks), MergePass: len(chunks) > 1,
 	}
+	ast, err := c.compactChunkAndMerge(ctx, chunks, req.SessionID, req.BranchID, &metrics)
+	if err != nil {
+		return CompactResponse{}, err
+	}
+	ast.InputTokens = metrics.InputTokens
+	ast.OutputTokens = metrics.OutputTokens
 
-	// Step 4: Enrich AST metadata
-	ast.InputTokens = totalInputTokens
-	ast.OutputTokens = totalOutputTokens
-
-	// Step 5: Serialize AST for blob storage
+	// Serialize AST for blob storage
 	rawAST, err := json.Marshal(ast)
 	if err != nil {
 		return CompactResponse{}, fmt.Errorf("marshal AST: %w", err)
 	}
 	ast.ByteReduction = inputBytes - len(rawAST)
 
-	// Step 6: Build summary checkpoint referencing this AST
+	// Build summary checkpoint referencing this AST
 	summaryID := fmt.Sprintf("gemini-compact-%s-%d", req.BranchID, time.Now().UnixNano())
 	blobRef := fmt.Sprintf("blob://compact/%s/%s", req.SessionID, summaryID)
 
@@ -186,124 +141,127 @@ func (c *GeminiCompactor) CompactContext(ctx context.Context, req CompactRequest
 		compressionPct = (1.0 - float64(len(rawAST))/float64(inputBytes)) * 100
 	}
 
-	return CompactResponse{
-		AST:        ast,
-		Checkpoint: checkpoint,
-		RawAST:     rawAST,
-		Metrics: CompactMetrics{
-			InputEvents:    len(req.Events),
-			InputBytes:     inputBytes,
-			OutputBytes:    len(rawAST),
-			CompressionPct: compressionPct,
-			InputTokens:    totalInputTokens,
-			OutputTokens:   totalOutputTokens,
-			GeminiLatency:  totalGeminiLatency,
-			TotalLatency:   totalLatency,
-			ChunkCount:     chunkCount,
-			MergePass:      mergePass,
-		},
-	}, nil
+	metrics.OutputBytes = len(rawAST)
+	metrics.CompressionPct = compressionPct
+	metrics.TotalLatency = totalLatency
+	return CompactResponse{AST: ast, Checkpoint: checkpoint, RawAST: rawAST, Metrics: metrics}, nil
 }
 
-// singlePassResult holds a single compaction pass result.
-type singlePassResult struct {
-	ast          TokenAST
-	inputTokens  int
-	outputTokens int
-	latency      time.Duration
-}
-
-// compactSinglePass sends one chunk of events to Gemini and returns the parsed AST.
-func (c *GeminiCompactor) compactSinglePass(
-	ctx context.Context,
-	events []eventlog.SerializedEvent,
-	sessionID, branchID string,
-) (singlePassResult, error) {
-	geminiResult, err := c.adapter.Compact(ctx, events, sessionID, branchID)
-	if err != nil {
-		return singlePassResult{}, fmt.Errorf("gemini compact: %w", err)
+// fitBatches finds the largest chronological prefix that fits each request.
+// Adding an event or summary only increases the encoded prompt length.
+func fitBatches[T any](ctx context.Context, adapter *GeminiAdapter, items []T, branchID string,
+	prompt func([]T, string) (string, string)) ([][]T, error) {
+	var batches [][]T
+	for len(items) > 0 {
+		low, high := 0, min(len(items), MaxChunkEvents)
+		n := high
+		for low < high {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			system, user := prompt(items[:n], branchID)
+			fits, err := adapter.fits(ctx, system, user)
+			if err != nil {
+				return nil, err
+			}
+			if fits {
+				low = n
+			} else {
+				high = n - 1
+			}
+			n = (low + high + 1) / 2
+		}
+		if low == 0 {
+			return nil, modelhttp.ErrBudgetExceeded
+		}
+		batches = append(batches, items[:low])
+		items = items[low:]
 	}
+	return batches, nil
+}
 
-	ast, err := ParseGeminiResponse(geminiResult.RawJSON, sessionID, branchID)
+func (c *GeminiCompactor) compactPass(ctx context.Context, system, user, sessionID, branchID string, metrics *CompactMetrics) (TokenAST, error) {
+	result, err := c.adapter.compact(ctx, system, user, sessionID, branchID)
 	if err != nil {
-		return singlePassResult{}, fmt.Errorf("parse AST: %w", err)
+		return TokenAST{}, err
 	}
-
-	return singlePassResult{
-		ast:          ast,
-		inputTokens:  geminiResult.InputTokens,
-		outputTokens: geminiResult.OutputTokens,
-		latency:      geminiResult.Latency,
-	}, nil
+	metrics.InputTokens += result.InputTokens
+	metrics.OutputTokens += result.OutputTokens
+	metrics.GeminiLatency += result.Latency
+	ast, err := ParseGeminiResponse(result.RawJSON, sessionID, branchID)
+	if err != nil {
+		return TokenAST{}, fmt.Errorf("parse AST: %w", err)
+	}
+	if err := ast.Validate(); err != nil {
+		return TokenAST{}, fmt.Errorf("validate AST: %w", err)
+	}
+	return ast, nil
 }
 
-// mergeResult holds the chunk-and-merge pipeline result.
-type mergeResult struct {
-	ast              TokenAST
-	totalInputTokens int
-	totalOutputTokens int
-	totalLatency     time.Duration
-}
-
-// compactChunkAndMerge splits events into chunks, compacts each, then merges.
-func (c *GeminiCompactor) compactChunkAndMerge(
-	ctx context.Context,
-	chunks [][]eventlog.SerializedEvent,
-	sessionID, branchID string,
-) (mergeResult, error) {
-	var totalInputTokens, totalOutputTokens int
-	var totalLatency time.Duration
-
-	// Phase 1: Compact each chunk individually
-	chunkASTs := make([]TokenAST, 0, len(chunks))
-	chunkSummaries := make([]chunkSummary, 0, len(chunks))
-
+func (c *GeminiCompactor) compactChunkAndMerge(ctx context.Context, chunks [][]eventlog.SerializedEvent,
+	sessionID, branchID string, metrics *CompactMetrics) (TokenAST, error) {
+	summaries := make([]chunkSummary, 0, len(chunks))
 	for i, chunk := range chunks {
-		result, err := c.compactSinglePass(ctx, chunk, sessionID, branchID)
+		system, user := BuildCompactionPrompt(chunk, branchID)
+		ast, err := c.compactPass(ctx, system, user, sessionID, branchID, metrics)
 		if err != nil {
-			return mergeResult{}, fmt.Errorf("chunk %d compaction: %w", i, err)
+			return TokenAST{}, fmt.Errorf("chunk %d compaction: %w", i, err)
 		}
-		chunkASTs = append(chunkASTs, result.ast)
-		totalInputTokens += result.inputTokens
-		totalOutputTokens += result.outputTokens
-		totalLatency += result.latency
-
-		// Extract a compact summary from this chunk's AST for the merge pass
-		root, ok := result.ast.Leaves[result.ast.RootID]
-		if ok {
-			cs := chunkSummary{
-				ChunkIndex:    i,
-				EventCount:    len(chunk),
-				RootSummary:   root.Summary,
-				Tags:          root.Tags,
-				Importance:    root.Importance,
-				EventCoverage: result.ast.EventCoverage,
-			}
-			// Also grab section-level summaries
-			for _, leaf := range result.ast.GetLeavesByDepth(2) {
-				cs.Sections = append(cs.Sections, sectionSummary{
-					ID:         leaf.ID,
-					Summary:    leaf.Summary,
-					Importance: leaf.Importance,
-					Tags:       leaf.Tags,
-				})
-			}
-			chunkSummaries = append(chunkSummaries, cs)
+		if len(chunks) == 1 {
+			return ast, nil
 		}
+		summaries = append(summaries, summarizeChunk(ast, i, len(chunk)))
 	}
 
-	// Phase 2: Merge — feed chunk summaries back to Gemini for final synthesis
-	mergeAST, err := c.mergeChunks(ctx, chunkASTs, chunkSummaries, sessionID, branchID)
-	if err != nil {
-		return mergeResult{}, fmt.Errorf("merge pass: %w", err)
+	// Each level must reduce the number of summaries. Carry singletons
+	// forward locally rather than paying to summarize them again.
+	for len(summaries) > 1 {
+		groups, err := fitBatches(ctx, c.adapter, summaries, branchID, buildMergePrompt)
+		if err != nil {
+			return TokenAST{}, fmt.Errorf("size merge: %w", err)
+		}
+		if len(groups) == len(summaries) {
+			return TokenAST{}, fmt.Errorf("cannot combine summaries: %w", modelhttp.ErrBudgetExceeded)
+		}
+		next := make([]chunkSummary, 0, len(groups))
+		for _, group := range groups {
+			if len(group) == 1 {
+				next = append(next, group[0])
+				continue
+			}
+			system, user := buildMergePrompt(group, branchID)
+			ast, err := c.compactPass(ctx, system, user, sessionID, branchID, metrics)
+			if err != nil {
+				return TokenAST{}, fmt.Errorf("merge pass: %w", err)
+			}
+			count := 0
+			for _, summary := range group {
+				count += summary.EventCount
+				ast.EventCoverage = append(ast.EventCoverage, summary.EventCoverage...)
+			}
+			ast.EventCoverage = deduplicateStrings(ast.EventCoverage)
+			if len(groups) == 1 {
+				return ast, nil
+			}
+			next = append(next, summarizeChunk(ast, group[0].ChunkIndex, count))
+		}
+		summaries = next
 	}
+	return TokenAST{}, ErrEmptyLeaf
+}
 
-	return mergeResult{
-		ast:               mergeAST,
-		totalInputTokens:  totalInputTokens,
-		totalOutputTokens: totalOutputTokens,
-		totalLatency:      totalLatency,
-	}, nil
+func summarizeChunk(ast TokenAST, index, count int) chunkSummary {
+	root := ast.Leaves[ast.RootID]
+	cs := chunkSummary{
+		ChunkIndex: index, EventCount: count, RootSummary: root.Summary,
+		Tags: root.Tags, Importance: root.Importance, EventCoverage: ast.EventCoverage,
+	}
+	for _, leaf := range ast.GetLeavesByDepth(2) {
+		cs.Sections = append(cs.Sections, sectionSummary{
+			ID: leaf.ID, Summary: leaf.Summary, Importance: leaf.Importance, Tags: leaf.Tags,
+		})
+	}
+	return cs
 }
 
 // chunkSummary is a compact representation of one chunk's output for the merge pass.
@@ -322,81 +280,6 @@ type sectionSummary struct {
 	Summary    string   `json:"summary"`
 	Importance float64  `json:"importance"`
 	Tags       []string `json:"tags,omitempty"`
-}
-
-// mergeChunks sends chunk summaries to Gemini for final synthesis.
-func (c *GeminiCompactor) mergeChunks(
-	ctx context.Context,
-	chunkASTs []TokenAST,
-	summaries []chunkSummary,
-	sessionID, branchID string,
-) (TokenAST, error) {
-	if len(summaries) == 0 {
-		return TokenAST{}, fmt.Errorf("no chunk summaries to merge")
-	}
-
-	// If only one chunk, return its AST directly
-	if len(summaries) == 1 {
-		return chunkASTs[0], nil
-	}
-
-	// Build merge prompt
-	systemPrompt, userPrompt := buildMergePrompt(summaries, branchID)
-
-	// Call Gemini for the merge — reuse the same adapter but with merge-specific prompts
-	mergeJSON, inputTokens, outputTokens, latency, err := c.adapter.CompactWithCustomPrompts(
-		ctx, systemPrompt, userPrompt, sessionID, branchID,
-	)
-	if err != nil {
-		return TokenAST{}, err
-	}
-
-	mergedAST, err := ParseGeminiResponse(mergeJSON, sessionID, branchID)
-	if err != nil {
-		return TokenAST{}, fmt.Errorf("parse merge AST: %w", err)
-	}
-
-	// Accumulate event coverage from all chunks
-	allEventIDs := make(map[string]bool)
-	for _, ast := range chunkASTs {
-		for _, id := range ast.EventCoverage {
-			allEventIDs[id] = true
-		}
-	}
-	for id := range allEventIDs {
-		mergedAST.EventCoverage = append(mergedAST.EventCoverage, id)
-	}
-
-	mergedAST.InputTokens = inputTokens
-	mergedAST.OutputTokens = outputTokens
-
-	// Accumulate latency across all chunk passes + merge
-	for _, ast := range chunkASTs {
-		_ = ast // latency tracked in caller
-	}
-	_ = latency // total latency tracked in caller
-
-	return mergedAST, nil
-}
-
-// splitIntoChunks divides events into chronological chunks, each under maxPerChunk.
-func splitIntoChunks(events []eventlog.SerializedEvent, maxPerChunk int) [][]eventlog.SerializedEvent {
-	if len(events) == 0 {
-		return nil
-	}
-	if len(events) <= maxPerChunk {
-		return [][]eventlog.SerializedEvent{events}
-	}
-
-	var chunks [][]eventlog.SerializedEvent
-	for i := 0; i < len(events); i += maxPerChunk {
-		end := i + maxPerChunk
-		if end > len(events) {
-			end = len(events)
-		}
-		chunks = append(chunks, events[i:end])
-	}
-	return chunks
 }
 
 // buildMergePrompt creates the Gemini prompt for the merge pass.
