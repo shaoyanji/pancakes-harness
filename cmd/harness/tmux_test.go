@@ -131,6 +131,42 @@ func TestTmuxLifecycle(t *testing.T) {
 	}
 }
 
+func TestTmuxBaguaBorders(t *testing.T) {
+	w := newTmuxWorkspace(t)
+	w.run(t, "new_session", map[string]any{"name": "forge", "job": "demo"})
+	tmux := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command("tmux", append([]string{"-u", "-L", w.socket}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("tmux %v: %v %s", args, err, out)
+		}
+		return string(out)
+	}
+	assertBorder := func(pane, glyph, caption string) {
+		t.Helper()
+		border := tmux("display-message", "-p", "-t", pane, "#{E:pane-border-format}")
+		if !strings.Contains(border, glyph) || !strings.Contains(border, caption) || !strings.Contains(border, pane) {
+			t.Errorf("expected %s %s on %s, got %q", glyph, caption, pane, border)
+		}
+	}
+	assertBorder("%0", "☳", "[demo running]")
+	tmux("select-pane", "-d", "-t", "%0")
+	assertBorder("%0", "☴", "[demo input paused]")
+	tmux("copy-mode", "-t", "%0")
+	assertBorder("%0", "☲", "[reading demo]")
+
+	w.run(t, "split", map[string]any{"pane": "%0", "direction": "right", "job": "test"})
+	w.run(t, "rename", map[string]any{"target": "@0", "name": "checks"})
+	got := w.run(t, "capture", map[string]any{"pane": "%1", "wait_seconds": 3, "lines": 1})
+	if strings.TrimSpace(got) != "%1 exited=0\nfixture ready" {
+		t.Fatalf("unexpected tool output: %q", got)
+	}
+	assertBorder("%1", "☰", "[test passed] — exit 0")
+	w.run(t, "new_window", map[string]any{"session": "$0", "job": "vet"})
+	w.run(t, "capture", map[string]any{"pane": "%2", "wait_seconds": 3})
+	assertBorder("%2", "☶", "[vet failed] — exit ")
+}
+
 func TestTmuxCaptureWaitsForExitCode(t *testing.T) {
 	w := newTmuxWorkspace(t)
 	// tmux reports pane_dead as soon as the terminal closes, even when
@@ -272,6 +308,15 @@ func TestTmuxIsolationAndValidation(t *testing.T) {
 
 func TestTmuxNotifications(t *testing.T) {
 	w := newTmuxWorkspace(t)
+	for _, icon := range []string{"heaven.png", "mountain.png"} {
+		data, err := os.ReadFile(filepath.Join("..", "..", "scripts", icon))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(w.dir, "scripts", icon), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	sh, err := exec.LookPath("sh")
 	if err != nil {
 		t.Fatal(err)
@@ -280,7 +325,8 @@ func TestTmuxNotifications(t *testing.T) {
 	// and fail so we can also check that the pane's result survives.
 	logPath := filepath.Join(w.dir, "notifications")
 	script := "#!" + sh + `
-printf '%s|%s|%s|%s|%s|%s|%s\n' "$@" >> "$NOTIFICATION_LOG"
+test -s "$6" || exit 2
+printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$@" >> "$NOTIFICATION_LOG"
 exit 1
 `
 	if err := os.WriteFile(filepath.Join(w.dir, "notify-send"), []byte(script), 0700); err != nil {
@@ -304,7 +350,7 @@ exit 1
 			time.Sleep(20 * time.Millisecond)
 		}
 	}
-	const success = "-a|pancakes-harness|-u|normal|--|Pancakes job finished|test in jobs (%0) · exit 0\n"
+	success := "-a|pancakes-harness|-u|normal|-i|" + w.dir + "/scripts/heaven.png|--|☰ [test passed] — exit 0|jobs · pane %0\n"
 	assertLog(success)
 	w.run(t, "rerun", map[string]any{"pane": "%0"})
 	assertLog(success + success)
@@ -315,7 +361,8 @@ exit 1
 	if !ok || code == "0" || code == "" {
 		t.Fatalf("unexpected failed job status: %q", out)
 	}
-	assertLog(success + success + "-a|pancakes-harness|-u|critical|--|Pancakes job failed|vet in jobs (%1) · exit " + code + "\n")
+	failure := "-a|pancakes-harness|-u|critical|-i|" + w.dir + "/scripts/mountain.png|--|☶ [vet failed] — exit " + code + "|jobs · pane %1\n"
+	assertLog(success + success + failure)
 	if got := w.run(t, "capture", map[string]any{"pane": "%0"}); !strings.Contains(got, "fixture ready") {
 		t.Fatalf("missing output after notifier failure: %q", got)
 	}

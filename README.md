@@ -201,13 +201,24 @@ detach. The interactive `demo` job connects to a running local harness on
 port 8080. The other jobs are the repository's `test`, `vet`, `check` and
 `build` tasks.
 
+The [Bagua theme](https://gist.github.com/shaoyanji/f82dee15acf675059ff32daccaf75e75)
+uses live captions such as `☱ [test running]`, `☰ [vet passed] — exit 0`
+and `☶ [build failed] — exit 1`. The pane border also marks a running
+action (☳), pending exit status (☵), paused input (☴) and scrollback
+inspection (☲). The status bar shows the detach shortcut (☷) when it fits.
+These labels live outside the captured text. Start a fresh workspace
+server to pick up the theme.
+
 For Linux desktop notifications, run `export PANCAKES_TMUX_NOTIFY=1` in
 your desktop session before starting the harness and the first workspace
 job. The tmux server reads this setting at startup. If it is already
 running, close its sessions when finished and start a new job to apply it.
 The Linux Nix shell supplies libnotify's `notify-send` and GNU `timeout`.
 Each job exit, including a rerun, sends the job name, session, pane ID and
-exit status. Success uses normal urgency and failure uses critical urgency.
+exit status. A jade ☰ icon marks normal success and a coral ☶ icon marks
+critical failure. Your desktop notification service controls the framing.
+For matching Dunst frames, append the application rules from
+`scripts/pancakes-bagua.conf` to your `dunstrc` and reload Dunst.
 The hook runs in the background with a three-second timeout. Pane output
 stays in tmux until requested through capture.
 
