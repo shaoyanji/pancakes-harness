@@ -1,5 +1,6 @@
 """JSON stdin/stdout adapter for the workspace read tasks in Taskfile.yml."""
 
+from decimal import Decimal
 import json
 from pathlib import Path
 import subprocess
@@ -33,9 +34,9 @@ def command(argv, args):
     elif "{lines}" in argv:
         expected.add("lines")
         lines = args.get("lines", 10)
-        if type(lines) is not int or not 1 <= lines <= 50:
+        if type(lines) not in (int, Decimal) or not 1 <= lines <= 50 or lines != int(lines):
             raise ValueError("expected 1 to 50 lines")
-        argv[argv.index("{lines}")] = str(lines)
+        argv[argv.index("{lines}")] = str(int(lines))
     if args.keys() - expected:
         raise ValueError("unexpected argument")
     return argv
@@ -64,7 +65,8 @@ def read_file(argv, path):
 
 
 def main():
-    request = json.load(sys.stdin)
+    # JSON Schema integers include 1.0 and 1e0. Keep fractions exact until validation.
+    request = json.load(sys.stdin, parse_float=Decimal)
     try:
         args = request["args"]
         if request["tool"] != sys.argv[1] or not isinstance(args, dict):
