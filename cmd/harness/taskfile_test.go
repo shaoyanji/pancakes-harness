@@ -170,11 +170,25 @@ func TestTaskfileOperations(t *testing.T) {
 	}
 }
 
-func TestHermesTaskfileGrep(t *testing.T) {
+func TestHermesTaskfileTurns(t *testing.T) {
+	for _, tc := range []struct{ tool, question, args, want string }{
+		{"grep", "find Atlas in notes.txt", `{"path":"notes.txt","pattern":"Atlas"}`, "2:Atlas is blue"},
+		{"head", "read first 1 line of notes.txt", `{"path":"notes.txt","lines":1}`, "one"},
+		{"tail", "read last 1 line of notes.txt", `{"path":"notes.txt","lines":1}`, "Atlas is blue"},
+		{"wc", "count lines in notes.txt", `{"path":"notes.txt"}`, "2"},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			checkTaskTurn(t, tc.tool, tc.question, tc.args, tc.want)
+		})
+	}
+}
+
+func checkTaskTurn(t *testing.T, tool, question, args, want string) {
+	t.Helper()
 	dir := taskWorkspace(t)
 	for name, body := range map[string]string{
 		"notes.txt":   "one\nAtlas is blue\n",
-		"needle.json": `{"function_calls":[{"name":"grep","arguments":{"path":"notes.txt","pattern":"Atlas"}}]}`,
+		"needle.json": fmt.Sprintf(`{"function_calls":[{"name":%q,"arguments":%s}]}`, tool, args),
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
 			t.Fatal(err)
@@ -187,10 +201,10 @@ func TestHermesTaskfileGrep(t *testing.T) {
 			return
 		}
 		input := body.Messages[0].Content
-		if !strings.Contains(input, "grep") || strings.Contains(input, "properties") || strings.Contains(input, "release") {
+		if !strings.Contains(input, tool) || strings.Contains(input, "properties") || strings.Contains(input, "release") {
 			t.Errorf("unexpected planner input %s", input)
 		}
-		step := `{"tool":"grep","task":"find Atlas in notes.txt","p":0.95,"margin":0.8,"return_summary":true}`
+		step := fmt.Sprintf(`{"tool":%q,"task":%q,"p":0.95,"margin":0.8,"return_summary":true}`, tool, question)
 		fmt.Fprintf(w, `{"choices":[{"message":{"content":%q}}]}`, step)
 	}))
 	defer upstream.Close()
@@ -199,19 +213,26 @@ func TestHermesTaskfileGrep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := router.New(router.Config{Catalog: catalog, Planner: hermes.NewForTest(upstream.URL), ToolCaller: router.ReplayToolCaller{Path: filepath.Join(dir, "needle.json")}})
+	r := router.New(router.Config{
+		Catalog:    catalog,
+		Planner:    hermes.NewForTest(upstream.URL),
+		ToolCaller: router.ReplayToolCaller{Path: filepath.Join(dir, "needle.json")},
+	})
 	runner, err := buildRunner(cfg, r)
 	if err != nil {
 		t.Fatal(err)
 	}
 	db := backend.NewMemoryBackend()
-	s, err := runtime.StartSession(runtime.Config{SessionID: "s", Backend: db, ModelAdapter: model.MockAdapter{}, ToolRunner: runner, Router: r})
+	s, err := runtime.StartSession(runtime.Config{
+		SessionID: "s", Backend: db, ModelAdapter: model.MockAdapter{},
+		ToolRunner: runner, Router: r,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	result, err := s.HandleUserTurn(ctx, "main", "find Atlas in notes.txt")
-	if err != nil || result.Answer != "2:Atlas is blue" {
+	result, err := s.HandleUserTurn(ctx, "main", question)
+	if err != nil || result.Answer != want {
 		t.Fatalf("result %+v, err %v", result, err)
 	}
 	events, err := db.ListEventsBySession(ctx, "s")
@@ -223,5 +244,5 @@ func TestHermesTaskfileGrep(t *testing.T) {
 			return
 		}
 	}
-	t.Fatal("missing grep result on event spine")
+	t.Fatalf("missing %s result on event spine", tool)
 }
