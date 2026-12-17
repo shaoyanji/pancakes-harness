@@ -179,15 +179,21 @@ func (r *Router) Next(ctx context.Context, in PlanInput) (Step, error) {
 	if errors.Is(err, hermes.ErrBudgetExceeded) {
 		return Step{}, fmt.Errorf("%w: planner", ErrBudgetExceeded)
 	}
-	if errors.Is(err, hermes.ErrAttemptLimit) {
-		return Step{
-			Decision: RouteDecision{Action: ActionEscalate, Lane: LaneEscalate, DecisionModel: result.Model,
-				Reason: err.Error(), Verdict: Verdict{Status: "exhausted"}},
-			Provider: result.Provider, StyleDigest: digest, Attempts: result.Attempts, EnvelopeBytes: result.EnvelopeBytes, TotalBytes: result.TotalBytes,
-		}, nil
+	step := Step{
+		Provider: result.Provider, StyleDigest: digest, Attempts: result.Attempts,
+		EnvelopeBytes: result.EnvelopeBytes, TotalBytes: result.TotalBytes,
 	}
 	if err != nil {
-		return Step{}, err
+		step.Decision = RouteDecision{
+			Action: ActionEscalate, Lane: LaneEscalate, DecisionModel: result.Model,
+			Reason: "Hermes planning failed", Verdict: Verdict{Status: "failed"},
+		}
+		if errors.Is(err, hermes.ErrAttemptLimit) {
+			step.Decision.Reason = err.Error()
+			step.Decision.Verdict.Status = "exhausted"
+			return step, nil
+		}
+		return step, err
 	}
 	elapsed := time.Since(started)
 	decision := RouteDecision{ToolCaller: callerName(r.toolCaller)}
@@ -216,10 +222,8 @@ func (r *Router) Next(ctx context.Context, in PlanInput) (Step, error) {
 	decision.DecisionModel = result.Model
 	decision.DecisionLatencyMS = elapsed.Milliseconds()
 	decision.TotalLatencyMS = time.Since(started).Milliseconds()
-	return Step{
-		Decision: decision, Query: next.Recall, Answer: next.Answer, Note: next.Note,
-		ReturnSummary: next.ReturnSummary, Provider: result.Provider,
-		StyleDigest: digest,
-		Attempts:    result.Attempts, EnvelopeBytes: result.EnvelopeBytes, TotalBytes: result.TotalBytes,
-	}, err
+	step.Decision = decision
+	step.Query, step.Answer, step.Note = next.Recall, next.Answer, next.Note
+	step.ReturnSummary = next.ReturnSummary
+	return step, err
 }

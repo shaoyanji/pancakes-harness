@@ -313,6 +313,31 @@ func TestExternalRecallReceipts(t *testing.T) {
 	t.Fatal("packet omitted durable external reference")
 }
 
+func TestHermesFailedChainReceipts(t *testing.T) {
+	db := backend.NewMemoryBackend()
+	h := plannerServer(t, db, exchange{"hostname", "", "invalid planner reply"})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/turn", strings.NewReader(`{"session_id":"s","text":"hostname"}`)))
+	if rec.Code != 500 {
+		t.Fatalf("expected provider failure, got %d", rec.Code)
+	}
+	events, err := db.ListEventsBySession(context.Background(), "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kinds []string
+	for _, e := range events {
+		kinds = append(kinds, e.Kind)
+		if e.Kind == eventlog.KindPacketSent && (e.Meta["attempts"] != 1 || e.Meta["total_envelope_bytes"].(int) <= 0) {
+			t.Fatalf("missing attempt accounting: %+v", e.Meta)
+		}
+	}
+	if !slices.Equal(kinds, []string{eventlog.KindTurnUser, eventlog.KindPacketSent, eventlog.KindRouterDecision}) ||
+		events[2].Meta["status"] != "failed" {
+		t.Fatalf("failed planner receipts: %+v", events)
+	}
+}
+
 func TestHermesBindingFailureReceipts(t *testing.T) {
 	db := backend.NewMemoryBackend()
 	h := plannerWithCaller(t, db, router.StaticToolCaller{Err: router.ErrBudgetExceeded}, exchange{"host_name", "", hostStep})

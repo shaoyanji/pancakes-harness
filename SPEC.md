@@ -146,7 +146,9 @@ provider, model, attempts, winning `envelope_bytes` and `total_envelope_bytes`
 across attempts. It also records `response.received` and `router.decision` with
 the action. The latter includes the step, recall query and `return_summary` flag.
 Exhausting the attempt budget records the last attempted envelope and an
-`exhausted` route status without a successful response event. The API reports
+`exhausted` route status without a successful response event. If all eligible
+providers fail before the limit, the receipt records `failed` and the API
+returns the planner error. The API reports
 the last attempted envelope size.
 
 #### Go Task binding
