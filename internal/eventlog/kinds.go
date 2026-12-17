@@ -9,6 +9,7 @@ const (
 	KindSummaryCheckpoint = "summary.checkpoint"
 	KindSummaryRebuild    = "summary.rebuild"
 	KindBranchFork        = "branch.fork"
+	KindPacketContext     = "packet.context" // digest of a recalled external line
 	KindPacketCandidate   = "packet.candidate"
 	KindPacketSent        = "packet.sent"
 	KindPacketRejected    = "packet.rejected_budget"

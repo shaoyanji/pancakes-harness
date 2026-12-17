@@ -2,11 +2,13 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -177,4 +179,29 @@ func TestHermesExecutionBoundaries(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExternalRecallReceipts(t *testing.T) {
+	db := backend.NewMemoryBackend()
+	h := plannerServer(t, db, exchange{"held locally", "violet", `{"recall":"violet"}`}, exchange{"violet", "", `{"answer":"matched"}`})
+	body, _ := json.Marshal(agentCallRequest{SessionID: "s", BranchID: "main", Task: "find color", ExternalContext: strings.Repeat("filler\n", 200) + "violet"})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/agent-call", strings.NewReader(string(body))))
+	if rec.Code != 200 {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	events, err := db.ListEventsBySession(context.Background(), "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var digestID string
+	for _, e := range events {
+		if e.Kind == eventlog.KindPacketContext && e.Meta["sha256"] == fmt.Sprintf("%x", sha256.Sum256([]byte("violet"))) {
+			digestID = e.ID
+		}
+		if e.Kind == eventlog.KindPacketSent && digestID != "" && slices.Contains(e.Refs, digestID) {
+			return
+		}
+	}
+	t.Fatal("packet omitted durable external reference")
 }

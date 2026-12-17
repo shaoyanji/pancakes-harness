@@ -110,7 +110,7 @@ with 60 seconds per decision and the enclosing turn deadline taking precedence.
   records and recognized credential patterns. At most three distinct facts fit
   in the 1,024-byte JSON result. External context up to 1,024 bytes accompanies
   the first decision. Longer context contributes eligible whole lines to the
-  temporary index.
+  temporary index. Selected lines get local `packet.context` receipts with the zero-based line index and SHA-256 digest.
 - `execute_tool` requires a configured caller and, for execution, a local command
   binding. `Router.Bind` passes a single schema and a subtask up to 1,024 bytes to
   the caller. The existing gates use the planner's self-reported probability and

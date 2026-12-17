@@ -2,8 +2,10 @@ package runtime
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -90,6 +92,20 @@ func (s *Session) runPlan(ctx context.Context, user eventlog.Event, external str
 				return out, err
 			}
 			for _, fact := range facts {
+				// External lines live only in the temporary index. Reference a
+				// durable digest of the selected line without storing the input.
+				if line, ok := strings.CutPrefix(fact.ID, user.ID+".context."); ok {
+					fact.Kind = eventlog.KindPacketContext
+					fact.ID = s.nextEventID(fact.Kind)
+					receipt := eventlog.Event{
+						ID: fact.ID, SessionID: s.id, BranchID: branch, TS: time.Now().UTC(),
+						Kind: fact.Kind, Refs: []string{user.ID},
+						Meta: map[string]any{"line": line, "sha256": fmt.Sprintf("%x", sha256.Sum256([]byte(fact.Text)))},
+					}
+					if err := s.backendAppendEvent(ctx, receipt); err != nil {
+						return out, err
+					}
+				}
 				in.Observation = append(in.Observation, fact.Kind+": "+fact.Text)
 				inputs = append(inputs, egress.Selected{ID: fact.ID, Kind: fact.Kind, Text: fact.Text, Include: true, Class: egress.ClassPassthrough, Reason: egress.ReasonBranchLocality})
 			}
