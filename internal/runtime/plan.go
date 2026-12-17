@@ -49,7 +49,12 @@ func (s *Session) runPlan(ctx context.Context, user eventlog.Event, external str
 					step.Decision.Reason = "tool binding failed"
 				}
 				out.PacketEnvelopeBytes = step.EnvelopeBytes
-				if persistErr := s.recordStep(ctx, branch, n, step, inputs); persistErr != nil {
+				// A turn timeout stops inference, but the local failure receipt
+				// still needs a bounded opportunity to reach the event log.
+				receiptCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+				persistErr := s.recordStep(receiptCtx, branch, n, step, inputs)
+				cancel()
+				if persistErr != nil {
 					return out, errors.Join(err, persistErr)
 				}
 			}

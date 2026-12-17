@@ -3,17 +3,52 @@ package runtime
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"pancakes-harness/internal/assembler"
 	"pancakes-harness/internal/backend"
 	"pancakes-harness/internal/backend/xs"
 	"pancakes-harness/internal/eventlog"
+	"pancakes-harness/internal/hermes"
 	"pancakes-harness/internal/model"
+	"pancakes-harness/internal/router"
 	"pancakes-harness/internal/tools"
 )
+
+func TestHermesTurnDeadlineRetainsAttempt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-ctx.Done()
+	}))
+	defer upstream.Close()
+	db := backend.NewMemoryBackend()
+	session, err := StartSession(Config{
+		SessionID: "timeout", Backend: db, ModelAdapter: model.MockAdapter{},
+		Router: router.New(router.Config{Planner: hermes.NewForTest(upstream.URL, upstream.URL)}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := session.HandleUserTurn(ctx, "main", "what is the status?")
+	if !errors.Is(err, context.DeadlineExceeded) || result.PacketEnvelopeBytes == 0 {
+		t.Fatalf("expected deadline during planning, got %+v, %v", result, err)
+	}
+	events, err := db.ListEventsBySession(context.Background(), "timeout")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{eventlog.KindTurnUser, eventlog.KindPacketSent, eventlog.KindRouterDecision}
+	if !slices.Equal(kinds(events), want) || events[1].Meta["attempts"] != 1 || events[2].Meta["status"] != "failed" {
+		t.Fatalf("deadline receipts: %+v", events)
+	}
+}
 
 func TestEndToEndLocalSessionValidModelResponse(t *testing.T) {
 	t.Parallel()
