@@ -147,7 +147,8 @@ func (s *Session) runPlan(ctx context.Context, user eventlog.Event, external str
 				in.LastStep = true
 				continue
 			}
-			summary := strings.TrimSpace(readMetaString(result.Meta, "summary"))
+			// File reads can contain significant indentation or whitespace-only lines.
+			summary := readMetaString(result.Meta, "summary")
 			if summary == "" || len(summary) > maxObservationBytes {
 				if step.Attempts == 0 {
 					out.Decision, out.Answer = "escalate", call.Tool+" returned no compact summary"

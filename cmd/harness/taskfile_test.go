@@ -278,6 +278,8 @@ func TestHermesTaskfileTurns(t *testing.T) {
 		{"grep", "find Atlas in notes.txt and log.txt", `{"path":"notes.txt","additional_paths":["log.txt"],"pattern":"Atlas"}`, "\"notes.txt\": 2:Atlas is blue\n\"log.txt\": 1:Atlas started"},
 		{"grep", "find a single space in notes.txt", `{"path":"notes.txt","pattern":" "}`, "2:Atlas is blue"},
 		{"head", "read first 1 line of notes.txt", `{"path":"notes.txt","lines":1}`, "one"},
+		{"head", "read first line of code.txt", `{"path":"code.txt","lines":1}`, "\treturn 1  "},
+		{"tail", "read last line of code.txt", `{"path":"code.txt","lines":1}`, "  "},
 		{"tail", "read last 1 line of notes.txt", `{"path":"notes.txt","lines":1}`, "Atlas is blue"},
 		{"wc", "count lines in notes.txt", `{"path":"notes.txt"}`, "2"},
 	} {
@@ -292,6 +294,7 @@ func checkTaskTurn(t *testing.T, tool, question, args, want string) {
 	dir := taskWorkspace(t)
 	for name, body := range map[string]string{
 		"notes.txt":   "one\nAtlas is blue\n",
+		"code.txt":    "\treturn 1  \n  \n",
 		"log.txt":     "Atlas started\n",
 		"needle.json": fmt.Sprintf(`{"function_calls":[{"name":%q,"arguments":%s}]}`, tool, args),
 	} {
