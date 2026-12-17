@@ -3,6 +3,7 @@ package modelhttp
 
 import (
 	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"net/http"
 	"time"
@@ -12,8 +13,9 @@ import (
 
 var ErrBudgetExceeded = errors.New("HTTP request exceeds 14336-byte envelope budget")
 
-// Match Request.Write: direct HTTP/1.1, without automatic gzip headers.
-var direct = &http.Transport{
+// Match Request.Write or WriteProxy: HTTP/1.1 without automatic gzip headers.
+var defaultTransport = &http.Transport{
+	Proxy:                  http.ProxyFromEnvironment,
 	TLSNextProto:           map[string]func(string, *tls.Conn) http.RoundTripper{},
 	DisableCompression:     true,
 	MaxResponseHeaderBytes: 32 << 10,
@@ -30,6 +32,10 @@ func (n *counter) Write(p []byte) (int, error) {
 // Measure serializes a copy of a replayable JSON POST, leaving the original
 // body ready for the network. Include auth synthesized by http.Client.
 func Measure(req *http.Request) (assembler.Measurement, error) {
+	return measure(req, defaultTransport)
+}
+
+func measure(req *http.Request, base http.RoundTripper) (assembler.Measurement, error) {
 	if req.GetBody == nil {
 		return assembler.Measurement{}, errors.New("expected a replayable model request")
 	}
@@ -38,16 +44,34 @@ func Measure(req *http.Request) (assembler.Measurement, error) {
 		password, _ := user.Password()
 		probe.SetBasicAuth(user.Username(), password)
 	}
+	write := probe.Write
+	line := len(req.Method) + 1 + len(req.URL.RequestURI()) + len(" HTTP/1.1\r\n")
+	// HTTP forward proxies receive an absolute target. HTTPS tunnels and
+	// SOCKS proxies carry the original origin-form model request.
+	if tr, ok := base.(*http.Transport); ok && tr.Proxy != nil && req.URL.Scheme == "http" {
+		proxy, err := tr.Proxy(req)
+		if err != nil {
+			return assembler.Measurement{}, err
+		}
+		if proxy != nil && proxy.Scheme != "socks5" && proxy.Scheme != "socks5h" {
+			write = probe.WriteProxy
+			line += len(req.URL.Scheme) + len("://") + len(req.Host)
+			if user := proxy.User; user != nil {
+				password, _ := user.Password()
+				auth := base64.StdEncoding.EncodeToString([]byte(user.Username() + ":" + password))
+				probe.Header.Set("Proxy-Authorization", "Basic "+auth)
+			}
+		}
+	}
 	body, err := req.GetBody()
 	if err != nil {
 		return assembler.Measurement{}, err
 	}
 	probe.Body = body
 	var size counter
-	if err := probe.Write(&size); err != nil {
+	if err := write(&size); err != nil {
 		return assembler.Measurement{}, err
 	}
-	line := len(req.Method) + 1 + len(req.URL.RequestURI()) + len(" HTTP/1.1\r\n")
 	overhead := int(size) - int(req.ContentLength)
 	return assembler.Measurement{
 		RequestLineBytes: line,
@@ -64,7 +88,7 @@ type boundedTransport struct{ base http.RoundTripper }
 // can be sent under the size measurement of an earlier request.
 func (t boundedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// An injected transport (e.g. custom TLS) may otherwise add gzip
-	// after measurement. The default direct transport disables it.
+	// after measurement. The default transport disables it.
 	if tr, ok := t.base.(*http.Transport); ok && !tr.DisableCompression && req.Header.Get("Accept-Encoding") == "" {
 		req = req.Clone(req.Context())
 		req.Header.Set("Accept-Encoding", "identity")
@@ -73,7 +97,7 @@ func (t boundedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		req.Body.Close()
 		return nil, ErrBudgetExceeded
 	}
-	m, err := Measure(req)
+	m, err := measure(req, t.base)
 	if err != nil || m.EnvelopeBytes > assembler.MaxEnvelopeBytes {
 		req.Body.Close()
 		if err != nil {
@@ -88,7 +112,7 @@ func Do(client *http.Client, req *http.Request) (*http.Response, error) {
 	c := *client
 	base := c.Transport
 	if base == nil {
-		base = direct
+		base = defaultTransport
 	}
 	c.Transport = boundedTransport{base: base}
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
