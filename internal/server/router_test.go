@@ -141,7 +141,7 @@ func TestFindTraceStopsAtCurrentTurnUserMessage(t *testing.T) {
 	}
 
 	srv := newTestServer(t, mem)
-	trace := srv.findTrace("s1", "b1")
+	trace := srv.findTrace(context.Background(), "s1", "b1")
 	if trace.PacketEventID != "" || trace.ResponseEventID != "" {
 		t.Fatalf("expected empty trace for short-circuited turn, got %+v", trace)
 	}
