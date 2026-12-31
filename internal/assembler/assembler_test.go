@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestAssembleEnforces14336ByteEnvelope(t *testing.T) {
@@ -287,5 +288,19 @@ func TestAssembleExternalContextDroppedBeforeCompaction(t *testing.T) {
 	}
 	if BodyContainsText(result.BodyJSON, strings.Repeat("E", 32)) {
 		t.Fatalf("external context should be omitted from body json after budget drop: %s", string(result.BodyJSON))
+	}
+}
+
+func TestToolResultExcerptDoesNotSplitUTF8(t *testing.T) {
+	t.Parallel()
+
+	// 255 ASCII bytes then a 3-byte rune straddling the 256-byte cut.
+	text := strings.Repeat("a", ToolResultExcerptBytes-1) + "€€"
+	item := normalizeToolResultItem(WorkingItem{ID: "t", Kind: "tool.result", Text: text})
+	if !utf8.ValidString(item.Text) {
+		t.Fatalf("excerpt is invalid UTF-8: %q", item.Text)
+	}
+	if len(item.Text) > ToolResultExcerptBytes {
+		t.Fatalf("excerpt too long: %d", len(item.Text))
 	}
 }

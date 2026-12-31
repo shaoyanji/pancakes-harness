@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // Budget defaults to the HTTP envelope. Only a non-HTTP adapter supplies
@@ -234,7 +235,18 @@ func normalizeToolResultItem(item WorkingItem) WorkingItem {
 		return item
 	}
 	if len(item.Text) > ToolResultExcerptBytes {
-		item.Text = item.Text[:ToolResultExcerptBytes]
+		item.Text = item.Text[:runeBoundary(item.Text, ToolResultExcerptBytes)]
 	}
 	return item
+}
+
+// runeBoundary returns the largest index <= n that does not split a UTF-8 rune.
+func runeBoundary(s string, n int) int {
+	if n >= len(s) {
+		return len(s)
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return n
 }
