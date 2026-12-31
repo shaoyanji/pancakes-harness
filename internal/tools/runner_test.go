@@ -263,3 +263,42 @@ func TestToolResultEventShapeIsPersistenceFriendly(t *testing.T) {
 		t.Fatalf("expected result_json in event metadata: %#v", ev.Meta)
 	}
 }
+
+func TestTimeoutIsNotExtendedByChildHoldingStdout(t *testing.T) {
+	t.Parallel()
+
+	runner := NewRunner(map[string]CommandSpec{
+		"leaky": {
+			// The background sleep inherits stdout and outlives the tool process.
+			Path: "sh",
+			Args: []string{"-c", `sleep 5 & sleep 5`},
+		},
+	})
+	started := time.Now()
+	resp := runner.Run(context.Background(), Request{Tool: "leaky", CallID: "c-leak", Args: map[string]any{}, TimeoutMS: 100})
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("Run blocked %v on a child holding stdout", elapsed)
+	}
+	if resp.OK || resp.Error == nil || resp.Error.Type != ErrorTypeTimeout {
+		t.Fatalf("expected timeout failure, got %#v", resp)
+	}
+}
+
+func TestNilRunnerAndHugeTimeoutDoNotPanic(t *testing.T) {
+	t.Parallel()
+
+	var nilRunner *Runner
+	resp := nilRunner.Run(context.Background(), Request{Tool: "x", CallID: "c-nil", Args: map[string]any{}})
+	if resp.OK || resp.Error == nil || resp.Error.Type != ErrorTypeExec {
+		t.Fatalf("expected exec failure from nil runner, got %#v", resp)
+	}
+
+	// A huge timeout_ms must not overflow time.Duration into a negative value.
+	runner := NewRunner(map[string]CommandSpec{
+		"echo_tool": {Path: "sh", Args: []string{"-c", `cat >/dev/null; printf '{"ok":true,"call_id":"c-big","result":{},"summary":"s","artifacts":[]}'`}},
+	})
+	resp = runner.Run(context.Background(), Request{Tool: "echo_tool", CallID: "c-big", Args: map[string]any{}, TimeoutMS: int(^uint(0) >> 1)})
+	if !resp.OK {
+		t.Fatalf("expected success, got %#v", resp)
+	}
+}

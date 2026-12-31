@@ -34,6 +34,9 @@ import (
 // agentCallContractVersion is the contract version for /v1/agent-call responses.
 const agentCallContractVersion = "agent_call.v1"
 
+// maxRequestBodyBytes bounds every request body read by the handlers.
+const maxRequestBodyBytes = 1 << 20
+
 var (
 	ErrInvalidConfig = errors.New("invalid server config")
 )
@@ -66,8 +69,8 @@ type Server struct {
 
 	inflight *ingressctrl.Inflight
 
-	branchMu    sync.Mutex
-	branchLocks map[string]*sync.Mutex
+	sessionMu    sync.Mutex
+	sessionLocks map[string]*sessionLock
 
 	consultCounter uint64
 }
@@ -90,23 +93,39 @@ func New(cfg Config) (*Server, error) {
 	}
 	cfg.Metrics.SetModes(cfg.BackendMode, cfg.ModelMode)
 	return &Server{
-		cfg:         cfg,
-		inflight:    ingressctrl.NewInflight(),
-		branchLocks: make(map[string]*sync.Mutex),
+		cfg:          cfg,
+		inflight:     ingressctrl.NewInflight(),
+		sessionLocks: make(map[string]*sessionLock),
 	}, nil
 }
 
-func (s *Server) lockBranch(sessionID, branchID string) func() {
-	key := sessionID + "\x00" + branchID
-	s.branchMu.Lock()
-	mu, ok := s.branchLocks[key]
+// sessionLock is a reference-counted mutex so idle sessions do not accumulate.
+type sessionLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// lockSession serializes writers of one session. Every request builds its own
+// runtime.Session whose event ID counter starts at the session's event count,
+// so concurrent writers on any branch of a session would mint duplicate IDs.
+func (s *Server) lockSession(sessionID string) func() {
+	s.sessionMu.Lock()
+	l, ok := s.sessionLocks[sessionID]
 	if !ok {
-		mu = &sync.Mutex{}
-		s.branchLocks[key] = mu
+		l = &sessionLock{}
+		s.sessionLocks[sessionID] = l
 	}
-	s.branchMu.Unlock()
-	mu.Lock()
-	return mu.Unlock
+	l.refs++
+	s.sessionMu.Unlock()
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		s.sessionMu.Lock()
+		if l.refs--; l.refs == 0 {
+			delete(s.sessionLocks, sessionID)
+		}
+		s.sessionMu.Unlock()
+	}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -119,7 +138,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/branch/fork", s.handleBranchFork)
 	mux.HandleFunc("/v1/session/", s.handleSessionReplay)
 	mux.HandleFunc("/v1/dream", s.handleDream)
-	return mux
+	return http.MaxBytesHandler(mux, maxRequestBodyBytes)
 }
 
 type turnRequest struct {
@@ -253,7 +272,7 @@ func (s *Server) handleTurn(w http.ResponseWriter, r *http.Request) {
 	var req turnRequest
 	if err := decodeJSONBody(r, &req); err != nil {
 		s.cfg.Metrics.IncError(route)
-		writeJSONError(w, http.StatusBadRequest, "bad_request", err.Error())
+		writeDecodeError(w, err)
 		return
 	}
 	req.SessionID = strings.TrimSpace(req.SessionID)
@@ -269,7 +288,7 @@ func (s *Server) handleTurn(w http.ResponseWriter, r *http.Request) {
 		branch = "main"
 	}
 
-	unlock := s.lockBranch(req.SessionID, branch)
+	unlock := s.lockSession(req.SessionID)
 	defer unlock()
 
 	session, err := s.startSession(req.SessionID, branch)
@@ -310,7 +329,7 @@ func (s *Server) handleAgentCall(w http.ResponseWriter, r *http.Request) {
 	var req agentCallRequest
 	if err := decodeJSONBody(r, &req); err != nil {
 		s.cfg.Metrics.IncError(route)
-		writeJSONError(w, http.StatusBadRequest, "bad_request", err.Error())
+		writeDecodeError(w, err)
 		return
 	}
 	req.SessionID = strings.TrimSpace(req.SessionID)
@@ -469,8 +488,15 @@ func (s *Server) handleAgentCall(w http.ResponseWriter, r *http.Request) {
 	publish := func(out coalescedAgentCallResult) {
 		ticket.Complete(out, nil)
 	}
+	// Followers wait on the leader. Release them even if the leader panics or
+	// returns without publishing; Complete is a no-op after the first call.
+	defer publish(coalescedAgentCallResult{
+		Status:       http.StatusInternalServerError,
+		ErrorCode:    "agent_call_failed",
+		ErrorMessage: "leader request ended without a result",
+	})
 
-	unlock := s.lockBranch(req.SessionID, branch)
+	unlock := s.lockSession(req.SessionID)
 	defer unlock()
 
 	toolRunner := s.cfg.ToolRunner
@@ -516,7 +542,7 @@ func (s *Server) handleAgentCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	trace := s.findTrace(req.SessionID, branch)
+	trace := s.findTrace(ctx, req.SessionID, branch)
 	manifest, err := s.buildConsultManifest(req.SessionID, branch, fingerprint, pfResult, task, res.Selected, res.SelectionExplanation)
 	if err != nil {
 		s.cfg.Metrics.IncError(route)
@@ -588,7 +614,7 @@ func (s *Server) handleBranchFork(w http.ResponseWriter, r *http.Request) {
 	var req branchForkRequest
 	if err := decodeJSONBody(r, &req); err != nil {
 		s.cfg.Metrics.IncError(route)
-		writeJSONError(w, http.StatusBadRequest, "bad_request", err.Error())
+		writeDecodeError(w, err)
 		return
 	}
 	req.SessionID = strings.TrimSpace(req.SessionID)
@@ -599,6 +625,9 @@ func (s *Server) handleBranchFork(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "bad_request", "session_id, parent_branch_id, and child_branch_id are required")
 		return
 	}
+
+	unlock := s.lockSession(req.SessionID)
+	defer unlock()
 
 	session, err := s.startSession(req.SessionID, req.ParentBranchID)
 	if err != nil {
@@ -775,10 +804,11 @@ func (s *Server) handleDream(w http.ResponseWriter, r *http.Request) {
 	dreamEnabled := s.cfg.DreamDaemon != nil
 
 	var req dreamRequest
-	if r.ContentLength > 0 {
-		if err := decodeJSONBody(r, &req); err != nil {
+	// ContentLength is -1 for chunked bodies, so decode unless it is known empty.
+	if r.ContentLength != 0 {
+		if err := decodeJSONBody(r, &req); err != nil && !errors.Is(err, io.EOF) {
 			s.cfg.Metrics.IncError(route)
-			writeJSONError(w, http.StatusBadRequest, "bad_request", err.Error())
+			writeDecodeError(w, err)
 			return
 		}
 	}
@@ -798,9 +828,12 @@ func (s *Server) handleDream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctx, cancel := s.requestContext(r.Context())
+	defer cancel()
+
 	// If trigger=true, force execute regardless of thresholds
 	if req.Trigger {
-		result, err := s.cfg.DreamDaemon.Execute(r.Context(), sessionID)
+		result, err := s.cfg.DreamDaemon.Execute(ctx, sessionID)
 		if err != nil {
 			s.cfg.Metrics.IncError(route)
 			writeJSON(w, http.StatusOK, dreamResponse{
@@ -834,7 +867,7 @@ func (s *Server) handleDream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := s.cfg.DreamDaemon.Execute(r.Context(), sessionID)
+	result, err := s.cfg.DreamDaemon.Execute(ctx, sessionID)
 	if err != nil {
 		s.cfg.Metrics.IncError(route)
 		writeJSON(w, http.StatusOK, dreamResponse{
@@ -906,6 +939,15 @@ func decodeJSONBody(r *http.Request, dst any) error {
 		return errors.New("request body must contain a single JSON object")
 	}
 	return nil
+}
+
+func writeDecodeError(w http.ResponseWriter, err error) {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body too large")
+		return
+	}
+	writeJSONError(w, http.StatusBadRequest, "bad_request", err.Error())
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -998,8 +1040,8 @@ func (s *Server) buildConsultManifest(sessionID, branchID, fingerprint string, p
 	})
 }
 
-func (s *Server) findTrace(sessionID, branchID string) agentCallTrace {
-	events, err := s.cfg.Backend.ListEventsByBranch(context.Background(), sessionID, branchID)
+func (s *Server) findTrace(ctx context.Context, sessionID, branchID string) agentCallTrace {
+	events, err := s.cfg.Backend.ListEventsByBranch(ctx, sessionID, branchID)
 	if err != nil {
 		return agentCallTrace{}
 	}

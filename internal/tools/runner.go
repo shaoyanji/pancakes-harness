@@ -14,6 +14,13 @@ import (
 const (
 	DefaultMaxStdoutBytes = 1024 * 1024
 	DefaultMaxStderrBytes = 256 * 1024
+
+	defaultTimeout = 15 * time.Second
+	maxTimeout     = 10 * time.Minute
+	// killWaitDelay bounds how long Run waits for output pipes after the tool
+	// process exits or is killed. A grandchild that inherited stdout would
+	// otherwise block Run forever, past the tool timeout.
+	killWaitDelay = 500 * time.Millisecond
 )
 
 type CommandSpec struct {
@@ -72,6 +79,9 @@ func (r *Runner) HasTool(name string) bool {
 }
 
 func (r *Runner) Run(ctx context.Context, req Request) Response {
+	if r == nil {
+		return FailureFromError(req.CallID, ErrorTypeExec, "tool executable not configured")
+	}
 	if err := req.Validate(); err != nil {
 		return FailureFromError(req.CallID, ErrorTypeSchema, err.Error())
 	}
@@ -81,9 +91,14 @@ func (r *Runner) Run(ctx context.Context, req Request) Response {
 		return FailureFromError(req.CallID, ErrorTypeExec, "tool executable not configured")
 	}
 
-	timeout := time.Duration(req.TimeoutMS) * time.Millisecond
-	if timeout <= 0 {
-		timeout = 15 * time.Second
+	timeout := defaultTimeout
+	if req.TimeoutMS > 0 {
+		// Compare in milliseconds first: the Duration product can overflow.
+		if req.TimeoutMS >= int(maxTimeout/time.Millisecond) {
+			timeout = maxTimeout
+		} else {
+			timeout = time.Duration(req.TimeoutMS) * time.Millisecond
+		}
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -94,6 +109,7 @@ func (r *Runner) Run(ctx context.Context, req Request) Response {
 	}
 	cmd := exec.CommandContext(runCtx, spec.Path, spec.Args...)
 	cmd.Stdin = bytes.NewReader(input)
+	cmd.WaitDelay = killWaitDelay
 
 	stdout := newCappedBuffer(r.maxStdoutBytes)
 	stderr := newCappedBuffer(r.maxStderrBytes)
